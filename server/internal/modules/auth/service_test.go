@@ -18,6 +18,7 @@ import (
 	"tianshu/internal/platform/database"
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/platform/logger"
+	"tianshu/internal/platform/ratelimit"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/auditlog"
@@ -1419,15 +1420,15 @@ func TestActiveSessionsRevokePurgeAndAvatarURL(t *testing.T) {
 	}
 
 	// Cross-user revocation must return false and leave session untouched.
-	ok, err := svc.revokeUserSession(t.Context(), uuid.Must(uuid.NewV7()), claims2.SessionID)
+	ok, err := svc.revokeUserSessionUnlocked(t.Context(), uuid.Must(uuid.NewV7()), claims2.SessionID)
 	if err != nil || ok {
-		t.Fatalf("cross-user revokeUserSession = (%v, %v), want (false, nil)", ok, err)
+		t.Fatalf("cross-user revokeUserSessionUnlocked = (%v, %v), want (false, nil)", ok, err)
 	}
 
 	// Revoking session 2 immediately invalidates session 2 refresh token.
-	ok, err = svc.revokeUserSession(t.Context(), adminID, claims2.SessionID)
+	ok, err = svc.revokeUserSessionUnlocked(t.Context(), adminID, claims2.SessionID)
 	if err != nil || !ok {
-		t.Fatalf("revokeUserSession(2) = (%v, %v), want (true, nil)", ok, err)
+		t.Fatalf("revokeUserSessionUnlocked(2) = (%v, %v), want (true, nil)", ok, err)
 	}
 	if _, err := svc.Refresh(t.Context(), RefreshInput{RefreshToken: login2.RefreshToken}); err == nil {
 		t.Fatal("expected revoked session 2 refresh to fail")
@@ -1493,27 +1494,71 @@ func TestAccountRateLimiterDeterministicEviction(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	// minCap keeps the test cheap while exercising the eviction branch at the configured cap.
 	minCap := 3
-	lim := newAccountRateLimiter(2, time.Minute)
-	lim.capOverride = minCap
+	lim := ratelimit.NewFixedWindow(ratelimit.Config{
+		Limit:      1,
+		Window:     time.Minute,
+		MaxBuckets: minCap,
+	})
 
-	// Seed distinct keys with strictly increasing reset times; "oldest" resets earliest.
+	// Seed distinct keys with strictly increasing window timestamps; ident:user-0 resets earliest.
 	for i := range minCap {
-		lim.buckets["ident:user-"+strconv.Itoa(i)] = accountRateBucket{
-			count:   1,
-			resetAt: now.Add(time.Duration(i+1) * time.Second),
+		if ok, _ := lim.Allow("ident:user-"+strconv.Itoa(i), now.Add(time.Duration(i+1)*time.Second)); !ok {
+			t.Fatalf("seed allow for ident:user-%d unexpectedly denied", i)
 		}
 	}
 
 	// Admitting a new key at capacity must evict the earliest-resetting bucket (ident:user-0).
-	lim.allow("ident:new-key", now)
-	if _, exists := lim.buckets["ident:user-0"]; exists {
-		t.Fatal("expected oldest bucket (ident:user-0) to be evicted deterministically")
-	}
-	if _, exists := lim.buckets["ident:new-key"]; !exists {
+	checkAt := now.Add(time.Duration(minCap+1) * time.Second)
+	if ok, _ := lim.Allow("ident:new-key", checkAt); !ok {
 		t.Fatal("expected new key to be admitted after eviction")
 	}
-	if len(lim.buckets) != minCap {
-		t.Fatalf("bucket count = %d, want %d after eviction", len(lim.buckets), minCap)
+	if retry := lim.Peek("ident:user-0", checkAt); retry != 0 {
+		t.Fatalf("expected oldest bucket (ident:user-0) to be evicted deterministically, got retry=%d", retry)
+	}
+	if retry := lim.Peek("ident:user-1", checkAt); retry == 0 {
+		t.Fatal("expected newer bucket (ident:user-1) to remain tracked")
+	}
+	if retry := lim.Peek("ident:new-key", checkAt); retry == 0 {
+		t.Fatal("expected new key to be tracked after admission")
+	}
+}
+
+// TestLoginUnknownIdentifierSprayDoesNotEvictRealUserBucket ensures unknown-identifier probes
+// cannot evict an existing account's per-user rate-limit bucket.
+func TestLoginUnknownIdentifierSprayDoesNotEvictRealUserBucket(t *testing.T) {
+	svc, _, _, _, _ := newTestAuthHarnessWithAudit(t)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	svc.userRateLim = ratelimit.NewFixedWindow(ratelimit.Config{Limit: 1, Window: time.Minute, MaxBuckets: 2})
+	svc.identRateLim = ratelimit.NewFixedWindow(ratelimit.Config{Limit: 1, Window: time.Minute, MaxBuckets: 2})
+
+	// Exhaust the real admin account's per-user window (1 req/min in this test).
+	if _, err := svc.Login(t.Context(), LoginInput{
+		Identifier: "admin",
+		Password:   "correct-password-123",
+		ClientIP:   "10.0.0.1",
+	}); err != nil {
+		t.Fatalf("initial Login(admin) error = %v", err)
+	}
+
+	// Spray unknown identifiers far exceeding identRateLim.MaxBuckets=2.
+	for i := range 10 {
+		_, _ = svc.Login(t.Context(), LoginInput{
+			Identifier: "unknown-spray-" + strconv.Itoa(i),
+			Password:   "wrong-password-123",
+			ClientIP:   "10.0.0.2",
+		})
+	}
+
+	// Real admin account must remain rate-limited despite the unknown-identifier spray.
+	_, err := svc.Login(t.Context(), LoginInput{
+		Identifier: "admin",
+		Password:   "correct-password-123",
+		ClientIP:   "10.0.0.3",
+	})
+	appErr, ok := apperr.As(err)
+	if !ok || appErr.Status != http.StatusTooManyRequests || appErr.Code != apperr.CodeRateLimited {
+		t.Fatalf("post-spray Login(admin) err = %v, want 429 RATE_LIMITED", err)
 	}
 }
 

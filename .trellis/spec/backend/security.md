@@ -70,7 +70,7 @@
 | `POST /setup/init`   | 5 次/分钟/IP（`server.setup_rate_limit`，最小 1） |
 | `PUT /profile/password` | 5 次/分钟/用户（`server.password_change_rate_limit`，最小 1） |
 | 文件上传             | 20 次/分钟/用户（`storage.upload_rate_limit`，最小 1） |
-| 全局 API             | 按 IP（公开路由）/用户（已认证路由）令牌桶，通过 `server.api_rate_limit` 配置（默认 300 次/分钟，`0` 禁用） |
+| 全局 API             | 按 IP（公开路由）/用户（已认证路由）有界固定窗口限流，通过 `server.api_rate_limit` 配置（默认 300 次/分钟，`0` 禁用） |
 
 - 非文件上传 API 请求体大小受 `server.max_request_body_bytes`（默认 1 MiB，`0` 禁用）保护，超限返回 `413 PAYLOAD_TOO_LARGE`。
 

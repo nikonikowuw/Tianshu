@@ -199,3 +199,50 @@ func (s *Service) verifyActiveCaller(ctx context.Context, userID, sessionID uuid
 	}
 	return user, nil
 }
+
+// RevokeAllUserSessions revokes every active session of userID and participates in the caller's tx via ctx.
+func (s *Service) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error {
+	return s.sessions.RevokeAllUserSessions(ctx, userID)
+}
+
+// listActiveUserSessions returns non-revoked, non-expired sessions owned by userID.
+func (s *Service) listActiveUserSessions(ctx context.Context, userID uuid.UUID) ([]ActiveSession, error) {
+	items, err := s.store.ListActiveUserSessions(ctx, userID)
+	if err != nil {
+		return nil, apperr.Internal(fmt.Errorf("list active user sessions for %s: %w", userID, err))
+	}
+	if items == nil {
+		return make([]ActiveSession, 0), nil
+	}
+	return items, nil
+}
+
+// IsSessionActive reports whether sessionID belongs to userID and is neither revoked nor expired.
+func (s *Service) IsSessionActive(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+	return s.sessions.IsSessionActive(ctx, userID, sessionID)
+}
+
+// LockActiveSessionForShare locks sessionID FOR SHARE within an active transaction and reports whether it is active.
+func (s *Service) LockActiveSessionForShare(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+	return s.sessions.LockActiveSessionForShare(ctx, userID, sessionID)
+}
+
+// lockActiveSessionForShareUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
+func (s *Service) lockActiveSessionForShareUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+	return s.sessions.lockActiveSessionForShareUnlocked(ctx, userID, sessionID)
+}
+
+// revokeUserSessionUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
+func (s *Service) revokeUserSessionUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+	return s.sessions.revokeUserSessionUnlocked(ctx, userID, sessionID)
+}
+
+// RevokeOtherUserSessions revokes all active sessions owned by userID except keepSessionID.
+func (s *Service) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
+	return s.sessions.RevokeOtherUserSessions(ctx, userID, keepSessionID)
+}
+
+// revokeOtherUserSessionsUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
+func (s *Service) revokeOtherUserSessionsUnlocked(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
+	return s.sessions.revokeOtherUserSessionsUnlocked(ctx, userID, keepSessionID)
+}
