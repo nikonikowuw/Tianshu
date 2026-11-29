@@ -16,6 +16,8 @@ import (
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/storage"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
+	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/pagination"
 )
 
@@ -37,24 +39,15 @@ const (
 	auditStatusSuccess      = "success"
 )
 
-// ServiceConfig configures file size limits, extra allowed MIME types, and signed URL parameters.
+// ServiceConfig configures file size limits, upload rate limit, extra allowed MIME types, and signed URL parameters.
 type ServiceConfig struct {
 	MaxFileSizeBytes    int64
 	MaxAvatarSizeBytes  int64
+	UploadRateLimit     int
 	AllowedMIMETypes    []string
 	SignedURLSecret     string
 	SignedURLTTL        time.Duration
 	SignedURLPathPrefix string
-}
-
-// ServiceDeps holds optional cross-cutting dependencies for files.Service.
-type ServiceDeps struct {
-	Tx           TxRunner
-	Actors       ActorResolver
-	AvatarRef    AvatarRefChecker
-	AvatarCaller AvatarCallerValidator
-	Audit        AuditRecorder
-	Log          *slog.Logger
 }
 
 // Service orchestrates file validation, multi-driver storage persistence, signed URLs, and orphan cleanup.
@@ -64,13 +57,13 @@ type Service struct {
 	tx                  TxRunner
 	actors              ActorResolver
 	avatarRef           AvatarRefChecker
-	avatarCaller        AvatarCallerValidator
-	audit               AuditRecorder
+	audit               auditlog.Recorder
 	log                 *slog.Logger
 	signer              *urlSigner
 	signedURLPathPrefix string
 	maxFileSizeBytes    int64
 	maxAvatarSizeBytes  int64
+	uploadRateLimitPerM int
 	signedURLTTL        time.Duration
 	allowedMIMETypes    map[string]mimeRule
 	allowedExtensions   []string
@@ -112,6 +105,10 @@ func newServiceWithStore(
 	if ttl <= 0 {
 		ttl = defaultSignedURLTTL
 	}
+	uploadRateLimit := cfg.UploadRateLimit
+	if uploadRateLimit < 1 {
+		uploadRateLimit = uploadRateLimitPerMinute
+	}
 	log := deps.Log
 	if log == nil {
 		log = slog.Default()
@@ -124,18 +121,25 @@ func newServiceWithStore(
 		tx:                  deps.Tx,
 		actors:              deps.Actors,
 		avatarRef:           deps.AvatarRef,
-		avatarCaller:        deps.AvatarCaller,
 		audit:               deps.Audit,
 		log:                 log,
 		signer:              newURLSigner(cfg.SignedURLSecret),
 		signedURLPathPrefix: normalizeSignedURLPathPrefix(cfg.SignedURLPathPrefix),
 		maxFileSizeBytes:    maxFile,
 		maxAvatarSizeBytes:  maxAvatar,
+		uploadRateLimitPerM: uploadRateLimit,
 		signedURLTTL:        ttl,
 		allowedMIMETypes:    allowedMIMETypes,
 		allowedExtensions:   buildAllowedExtensions(allowedMIMETypes),
 		now:                 time.Now,
 	}
+}
+
+func (s *Service) uploadRateLimit() int {
+	if s.uploadRateLimitPerM < 1 {
+		return uploadRateLimitPerMinute
+	}
+	return s.uploadRateLimitPerM
 }
 
 func normalizeSignedURLPathPrefix(raw string) string {
@@ -180,22 +184,13 @@ func (s *Service) Upload(ctx context.Context, input UploadInput) (File, error) {
 	}
 	defer prepared.Close()
 
-	return s.persistPreparedUpload(ctx, prepared, "", auditActionUpload, input.UploaderID, input.Meta)
+	return s.persistPreparedUpload(ctx, prepared, "", auditActionUpload, input.UploaderID, input.UploaderUsername, input.Meta)
 }
 
 // UploadAvatar validates an image, strips EXIF via pure-Go re-encoding (<=512px PNG), and stores it.
 func (s *Service) UploadAvatar(ctx context.Context, input UploadInput) (File, error) {
 	if input.UploaderID == nil || *input.UploaderID == uuid.Nil {
 		return File{}, apperr.Unauthorized(apperr.CodeUnauthorized)
-	}
-	if s.avatarCaller != nil {
-		if err := s.avatarCaller.EnsureActiveAvatarCaller(ctx, *input.UploaderID, input.SessionID); err != nil {
-			var appErr *apperr.Error
-			if errors.As(err, &appErr) {
-				return File{}, appErr
-			}
-			return File{}, apperr.Internal(err)
-		}
 	}
 
 	prepared, err := prepareAvatarUpload(input.Filename, input.Reader, s.maxAvatarSizeBytes)
@@ -208,7 +203,7 @@ func (s *Service) UploadAvatar(ctx context.Context, input UploadInput) (File, er
 	}
 	defer prepared.Close()
 
-	return s.persistPreparedUpload(ctx, prepared, "avatars", auditActionUploadAvatar, input.UploaderID, input.Meta)
+	return s.persistPreparedUpload(ctx, prepared, "avatars", auditActionUploadAvatar, input.UploaderID, input.UploaderUsername, input.Meta)
 }
 
 // ValidateAndLockAvatarFile acquires a FOR SHARE row lock on fileID within the caller's
@@ -252,6 +247,7 @@ func (s *Service) persistPreparedUpload(
 	keyPrefix string,
 	auditAction string,
 	uploaderID *uuid.UUID,
+	uploaderUsername string,
 	meta RequestMeta,
 ) (File, error) {
 	if s.storage == nil || s.storage.Default() == nil {
@@ -295,15 +291,15 @@ func (s *Service) persistPreparedUpload(
 
 	// Phase 3: promote status to ready and record audit atomically.
 	var ready File
-	actorUsername := s.resolveUsername(ctx, uploaderID)
+	actorUsername := s.resolveUsername(ctx, uploaderID, uploaderUsername)
 	err = s.runInTx(ctx, func(txCtx context.Context) error {
 		var markErr error
 		ready, markErr = s.store.MarkFileReady(txCtx, id)
 		if markErr != nil {
-			return fmt.Errorf("mark file ready: %w", markErr)
+			return apperr.Internal(fmt.Errorf("mark file ready: %w", markErr))
 		}
 		if s.audit != nil {
-			if auditErr := s.audit.Record(txCtx, AuditEntry{
+			if auditErr := s.audit.Record(txCtx, auditlog.Entry{
 				ActorID:       cloneUUIDPtr(uploaderID),
 				ActorUsername: actorUsername,
 				Action:        auditAction,
@@ -320,14 +316,14 @@ func (s *Service) persistPreparedUpload(
 					"sha256":        ready.SHA256,
 				},
 			}); auditErr != nil {
-				return fmt.Errorf("record file upload audit: %w", auditErr)
+				return apperr.Internal(fmt.Errorf("record file upload audit: %w", auditErr))
 			}
 		}
 		return nil
 	})
 	if err != nil {
 		s.compensateFailedUpload(ctx, activeStore, id, objectKey)
-		return File{}, apperr.Internal(err)
+		return File{}, err
 	}
 
 	if uploaderID != nil && *uploaderID != uuid.Nil {
@@ -504,7 +500,7 @@ func storageOperationError(operation string, err error, notFoundAs404 bool) *app
 // deletion runs immediately after commit, and any storage failure is retried by CleanupOrphans.
 func (s *Service) Delete(ctx context.Context, input DeleteInput) error {
 	var target File
-	actorUsername := s.resolveUsername(ctx, input.ActorID)
+	actorUsername := s.resolveUsername(ctx, input.ActorID, input.ActorUsername)
 
 	err := s.runInTx(ctx, func(txCtx context.Context) error {
 		rec, lockErr := s.store.GetFileByIDForUpdate(txCtx, input.FileID)
@@ -530,7 +526,7 @@ func (s *Service) Delete(ctx context.Context, input DeleteInput) error {
 		}
 
 		if s.audit != nil {
-			if auditErr := s.audit.Record(txCtx, AuditEntry{
+			if auditErr := s.audit.Record(txCtx, auditlog.Entry{
 				ActorID:       cloneUUIDPtr(input.ActorID),
 				ActorUsername: actorUsername,
 				Action:        auditActionDelete,
@@ -554,11 +550,7 @@ func (s *Service) Delete(ctx context.Context, input DeleteInput) error {
 		return nil
 	})
 	if err != nil {
-		var appErr *apperr.Error
-		if errors.As(err, &appErr) {
-			return appErr
-		}
-		return apperr.Internal(err)
+		return err
 	}
 
 	if s.storage == nil {
@@ -699,17 +691,33 @@ func (s *Service) ctxLog(ctx context.Context) *slog.Logger {
 }
 
 func (s *Service) runInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	if s.tx != nil {
-		return s.tx.WithinTx(ctx, fn)
+	if s.tx == nil {
+		return apperr.Internal(errors.New("files service: tx runner not configured"))
 	}
-	return fn(ctx)
+	err := s.tx.WithinTx(ctx, fn)
+	if err != nil {
+		if appErr, ok := apperr.As(err); ok {
+			return appErr
+		}
+		return apperr.Internal(err)
+	}
+	return nil
 }
 
-func (s *Service) resolveUsername(ctx context.Context, userID *uuid.UUID) string {
-	if s.actors == nil || userID == nil || *userID == uuid.Nil {
+func (s *Service) resolveUsername(ctx context.Context, userID *uuid.UUID, explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	if userID == nil || *userID == uuid.Nil {
 		return ""
 	}
-	username, err := s.actors.GetUsername(ctx, *userID)
+	if id, ok := authctx.IdentityFromContext(ctx); ok && id.UserID == *userID && strings.TrimSpace(id.Username) != "" {
+		return strings.TrimSpace(id.Username)
+	}
+	if s.actors == nil {
+		return ""
+	}
+	names, err := s.actors.ListUsernamesByIDs(ctx, []uuid.UUID{*userID})
 	if err != nil {
 		s.ctxLog(ctx).Warn("failed to resolve actor username for file audit",
 			"user_id", userID.String(),
@@ -717,7 +725,7 @@ func (s *Service) resolveUsername(ctx context.Context, userID *uuid.UUID) string
 		)
 		return ""
 	}
-	return username
+	return names[*userID]
 }
 
 func (s *Service) hydrateUploaders(ctx context.Context, items []File) {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
 )
 
@@ -76,26 +77,24 @@ func (f File) Category() string {
 	return CategoryDocument
 }
 
-// RequestMeta carries caller network metadata for audit entries.
-type RequestMeta struct {
-	IPAddress string
-	UserAgent string
-}
+// RequestMeta aliases the shared caller network metadata for audit entries.
+type RequestMeta = auditlog.RequestMeta
 
 // UploadInput holds parameters for storing a general file or processed avatar.
 type UploadInput struct {
-	Filename   string
-	Reader     io.Reader
-	UploaderID *uuid.UUID
-	SessionID  uuid.UUID
-	Meta       RequestMeta
+	Filename         string
+	Reader           io.Reader
+	UploaderID       *uuid.UUID
+	UploaderUsername string
+	Meta             RequestMeta
 }
 
 // DeleteInput holds parameters for deleting a stored file.
 type DeleteInput struct {
-	FileID  uuid.UUID
-	ActorID *uuid.UUID
-	Meta    RequestMeta
+	FileID        uuid.UUID
+	ActorID       *uuid.UUID
+	ActorUsername string
+	Meta          RequestMeta
 }
 
 // ListFilter defines pagination, search, filtering, and sorting parameters for files.

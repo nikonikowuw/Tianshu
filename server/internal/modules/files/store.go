@@ -3,7 +3,6 @@ package files
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +12,7 @@ import (
 
 	"tianshu/internal/modules/files/internal/dbgen"
 	"tianshu/internal/platform/database"
+	"tianshu/internal/shared/query"
 )
 
 var errRecordNotFound = errors.New("file record not found")
@@ -212,10 +212,8 @@ func ptrToNullUUID(val *uuid.UUID) uuid.NullUUID {
 	return uuid.NullUUID{UUID: *val, Valid: true}
 }
 
-var ilikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
 func escapeILIKE(s string) string {
-	return ilikeEscaper.Replace(s)
+	return query.EscapeILIKE(s)
 }
 
 func nonNilStrings(in []string) []string {

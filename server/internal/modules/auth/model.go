@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"tianshu/internal/shared/auditlog"
 )
 
 // User represents the authenticated user profile returned in login/me responses.
@@ -22,9 +24,25 @@ type ActiveSession struct {
 	ID         uuid.UUID
 	IPAddress  string
 	UserAgent  string
+	IsCurrent  bool
 	LastUsedAt time.Time
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
+}
+
+// RevokeSessionInput defines parameters for revoking a single active session owned by the caller.
+type RevokeSessionInput struct {
+	UserID           uuid.UUID
+	CurrentSessionID uuid.UUID
+	SessionID        uuid.UUID
+	Meta             auditlog.RequestMeta
+}
+
+// RevokeOtherSessionsInput defines parameters for revoking all non-current active sessions owned by the caller.
+type RevokeOtherSessionsInput struct {
+	UserID           uuid.UUID
+	CurrentSessionID uuid.UUID
+	Meta             auditlog.RequestMeta
 }
 
 // LoginInput carries credentials and client metadata for authentication.

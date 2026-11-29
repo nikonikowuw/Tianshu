@@ -21,7 +21,10 @@ import (
 	"tianshu/internal/platform/database"
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
+	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/pagination"
+	"tianshu/internal/shared/query"
 )
 
 const (
@@ -61,20 +64,9 @@ type Service struct {
 	tx          TxRunner
 	cache       cache.Cache
 	i18n        *i18n.Bundle
-	audit       AuditRecorder
-	actors      ActorResolver
+	audit       auditlog.Recorder
 	log         *slog.Logger
 	cacheShards [cacheShardCount]userCacheShard
-}
-
-// ServiceDeps holds optional cross-cutting dependencies for access.Service.
-type ServiceDeps struct {
-	Tx     TxRunner
-	Cache  cache.Cache
-	I18n   *i18n.Bundle
-	Audit  AuditRecorder
-	Actors ActorResolver
-	Log    *slog.Logger
 }
 
 // NewService creates a new access Service backed by PostgreSQL.
@@ -95,13 +87,12 @@ func newServiceWithStore(s store, d ServiceDeps) *Service {
 		log = slog.Default()
 	}
 	svc := &Service{
-		store:  s,
-		tx:     d.Tx,
-		cache:  d.Cache,
-		i18n:   d.I18n,
-		audit:  d.Audit,
-		actors: d.Actors,
-		log:    log,
+		store: s,
+		tx:    d.Tx,
+		cache: d.Cache,
+		i18n:  d.I18n,
+		audit: d.Audit,
+		log:   log,
 	}
 	for i := range svc.cacheShards {
 		svc.cacheShards[i].gens = make(map[uuid.UUID]uint64)
@@ -150,13 +141,13 @@ func (s *Service) ListPermissionGroups() []PermissionGroupDef {
 func (s *Service) ListRoles(ctx context.Context, filter RoleListFilter) (pagination.Result[Role], error) {
 	pageParams := pagination.Normalize(filter.Pagination.Page, filter.Pagination.PageSize)
 	q := strings.TrimSpace(filter.Q)
-	if !isValidText(q) {
+	if !query.IsValidText(q) {
 		return pagination.Result[Role]{}, apperr.Validation([]apperr.FieldError{{
 			Field:   "q",
-			Message: "VALIDATION_DEFAULT",
+			Message: apperr.FieldDefault,
 		}})
 	}
-	query := listRolesQuery{
+	listQuery := listRolesQuery{
 		Q:                  q,
 		MatchedSystemCodes: s.matchSystemRoleCodes(q),
 		SuperAdminName:     s.resolveSystemRoleSortName(ctx),
@@ -167,7 +158,7 @@ func (s *Service) ListRoles(ctx context.Context, filter RoleListFilter) (paginat
 		Limit:              int32(pageParams.Limit()),
 	}
 
-	total, err := s.store.CountRoles(ctx, query)
+	total, err := s.store.CountRoles(ctx, listQuery)
 	if err != nil {
 		return pagination.Result[Role]{}, apperr.Internal(fmt.Errorf("count roles: %w", err))
 	}
@@ -175,7 +166,7 @@ func (s *Service) ListRoles(ctx context.Context, filter RoleListFilter) (paginat
 		return pagination.NewResult(make([]Role, 0), 0, pageParams), nil
 	}
 
-	roles, err := s.store.ListRoles(ctx, query)
+	roles, err := s.store.ListRoles(ctx, listQuery)
 	if err != nil {
 		return pagination.Result[Role]{}, apperr.Internal(fmt.Errorf("list roles: %w", err))
 	}
@@ -218,13 +209,13 @@ func (s *Service) CreateRole(ctx context.Context, input CreateRoleInput) (Role, 
 			Message: ErrCodeInvalidRoleCode,
 		})
 	}
-	if !isValidText(name) || utf8.RuneCountInString(name) < 1 || utf8.RuneCountInString(name) > maxRoleNameRunes {
+	if !query.IsValidText(name) || utf8.RuneCountInString(name) < 1 || utf8.RuneCountInString(name) > maxRoleNameRunes {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "name",
 			Message: ErrCodeInvalidRoleName,
 		})
 	}
-	if !isValidText(desc) || utf8.RuneCountInString(desc) > maxRoleDescRunes {
+	if !query.IsValidText(desc) || utf8.RuneCountInString(desc) > maxRoleDescRunes {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "description",
 			Message: ErrCodeInvalidRoleDesc,
@@ -276,7 +267,7 @@ func (s *Service) CreateRole(ctx context.Context, input CreateRoleInput) (Role, 
 		role.UserCount = 0
 		created = role
 
-		return s.recordAudit(txCtx, input.ActorID, input.Meta, auditResourceRole, auditActionCreate, role.ID.String(), map[string]any{
+		return s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceRole, auditActionCreate, role.ID.String(), map[string]any{
 			"code":        role.Code,
 			"name":        role.Name,
 			"permissions": perms,
@@ -294,7 +285,7 @@ func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, 
 	var nextName *string
 	if input.Name != nil {
 		trimmed := strings.TrimSpace(*input.Name)
-		if !isValidText(trimmed) || utf8.RuneCountInString(trimmed) < 1 || utf8.RuneCountInString(trimmed) > maxRoleNameRunes {
+		if !query.IsValidText(trimmed) || utf8.RuneCountInString(trimmed) < 1 || utf8.RuneCountInString(trimmed) > maxRoleNameRunes {
 			fieldErrs = append(fieldErrs, apperr.FieldError{
 				Field:   "name",
 				Message: ErrCodeInvalidRoleName,
@@ -307,7 +298,7 @@ func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, 
 	var nextDesc *string
 	if input.Description != nil {
 		trimmed := strings.TrimSpace(*input.Description)
-		if !isValidText(trimmed) || utf8.RuneCountInString(trimmed) > maxRoleDescRunes {
+		if !query.IsValidText(trimmed) || utf8.RuneCountInString(trimmed) > maxRoleDescRunes {
 			fieldErrs = append(fieldErrs, apperr.FieldError{
 				Field:   "description",
 				Message: ErrCodeInvalidRoleDesc,
@@ -421,7 +412,7 @@ func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, 
 		if updatePerms {
 			meta["permissions"] = finalPerms
 		}
-		return s.recordAudit(txCtx, input.ActorID, input.Meta, auditResourceRole, auditActionUpdate, saved.ID.String(), meta)
+		return s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceRole, auditActionUpdate, saved.ID.String(), meta)
 	})
 	if err != nil {
 		return Role{}, err
@@ -455,7 +446,7 @@ func (s *Service) DeleteRole(ctx context.Context, input DeleteRoleInput) error {
 			return apperr.Internal(fmt.Errorf("delete role %s: %w", existing.ID, delErr))
 		}
 
-		return s.recordAudit(txCtx, input.ActorID, input.Meta, auditResourceRole, auditActionDelete, existing.ID.String(), map[string]any{
+		return s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceRole, auditActionDelete, existing.ID.String(), map[string]any{
 			"code": existing.Code,
 			"name": existing.Name,
 		})
@@ -706,19 +697,7 @@ func userRoleAdvisoryLockKey(userID uuid.UUID) int64 {
 }
 
 func dedupeUUIDs(ids []uuid.UUID) []uuid.UUID {
-	if len(ids) <= 1 {
-		return ids
-	}
-	seen := make(map[uuid.UUID]struct{}, len(ids))
-	out := make([]uuid.UUID, 0, len(ids))
-	for _, id := range ids {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
-	}
-	return out
+	return query.DedupeUUIDs(ids)
 }
 
 func (s *Service) attachRolePermissions(ctx context.Context, roles []Role) error {
@@ -782,6 +761,7 @@ func (s *Service) resolveSystemRoleSortName(ctx context.Context) string {
 func (s *Service) recordAudit(
 	ctx context.Context,
 	actorID *uuid.UUID,
+	actorUsername string,
 	meta RequestMeta,
 	resource string,
 	action string,
@@ -791,18 +771,15 @@ func (s *Service) recordAudit(
 	if s.audit == nil {
 		return nil
 	}
-	actorUsername := ""
-	if actorID != nil && *actorID != uuid.Nil && s.actors != nil {
-		username, err := s.actors.GetUsername(ctx, *actorID)
-		if err != nil {
-			s.log.Warn("resolve actor username for access audit failed", "actor_id", actorID.String(), "error", err)
-		} else {
-			actorUsername = username
+	resolvedUsername := strings.TrimSpace(actorUsername)
+	if resolvedUsername == "" {
+		if id, ok := authctx.IdentityFromContext(ctx); ok && (actorID == nil || id.UserID == *actorID) {
+			resolvedUsername = strings.TrimSpace(id.Username)
 		}
 	}
-	if err := s.audit.Record(ctx, AuditEntry{
+	if err := s.audit.Record(ctx, auditlog.Entry{
 		ActorID:       actorID,
-		ActorUsername: actorUsername,
+		ActorUsername: resolvedUsername,
 		Action:        action,
 		Resource:      resource,
 		ResourceID:    resourceID,
@@ -818,10 +795,15 @@ func (s *Service) recordAudit(
 
 func (s *Service) withinTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	if s.tx == nil {
-		s.log.Warn("access.Service running without TxRunner; transaction guarantees are disabled")
-		return fn(ctx)
+		return apperr.Internal(errors.New("access service: tx runner not configured"))
 	}
-	return s.tx.WithinTx(ctx, fn)
+	err := s.tx.WithinTx(ctx, fn)
+	if err != nil {
+		if _, ok := apperr.As(err); !ok {
+			return apperr.Internal(err)
+		}
+	}
+	return err
 }
 
 func userCacheKey(userID uuid.UUID) string {

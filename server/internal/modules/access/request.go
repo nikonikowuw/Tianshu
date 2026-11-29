@@ -1,10 +1,7 @@
 package access
 
 import (
-	"cmp"
-	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -15,6 +12,7 @@ import (
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/pagination"
+	"tianshu/internal/shared/query"
 )
 
 const maxRoleQueryRunes = 100
@@ -45,27 +43,8 @@ type createMenuRequest struct {
 	Status         string  `json:"status" binding:"omitempty,oneof=active disabled"`
 }
 
-type optionalNullableString struct {
-	Set   bool
-	Value *string
-}
-
-func (o *optionalNullableString) UnmarshalJSON(data []byte) error {
-	o.Set = true
-	if string(data) == "null" {
-		o.Value = nil
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	o.Value = &s
-	return nil
-}
-
 type updateMenuRequest struct {
-	ParentID optionalNullableString `json:"parentId"`
+	ParentID query.OptionalNullableString `json:"parentId"`
 	// Code is immutable after creation; bound here only so client attempts to change it trigger a clear validation/conflict error.
 	Code           *string `json:"code" binding:"omitempty,max=64"`
 	Type           *string `json:"type" binding:"omitempty,oneof=directory menu button"`
@@ -96,7 +75,7 @@ func (r reorderMenusRequest) toInputItems() ([]ReorderMenuItem, error) {
 		if err != nil || id == uuid.Nil {
 			fieldErrs = append(fieldErrs, apperr.FieldError{
 				Field:   fmt.Sprintf("items[%d].id", idx),
-				Message: "VALIDATION_UUID",
+				Message: apperr.FieldUUID,
 			})
 			continue
 		}
@@ -114,7 +93,7 @@ func (r reorderMenusRequest) toInputItems() ([]ReorderMenuItem, error) {
 		})
 	}
 	if len(fieldErrs) > 0 {
-		return nil, apperr.Validation(dedupeSortFieldErrors(fieldErrs))
+		return nil, apperr.Validation(fieldErrs)
 	}
 	return out, nil
 }
@@ -137,10 +116,10 @@ func bindListRolesRequest(c *gin.Context) (RoleListFilter, error) {
 	page, pageSize, isSystem, fieldErrs := parseRoleQueryParams(c)
 
 	trimmedQ := strings.TrimSpace(c.Query("q"))
-	if !isValidText(trimmedQ) || utf8.RuneCountInString(trimmedQ) > maxRoleQueryRunes {
+	if !query.IsValidText(trimmedQ) || utf8.RuneCountInString(trimmedQ) > maxRoleQueryRunes {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "q",
-			Message: "VALIDATION_DEFAULT",
+			Message: apperr.FieldDefault,
 		})
 	}
 
@@ -148,7 +127,7 @@ func bindListRolesRequest(c *gin.Context) (RoleListFilter, error) {
 	if sortVal != "" && normalizeRoleSort(sortVal) == "" {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "sort",
-			Message: "VALIDATION_ONE_OF",
+			Message: apperr.FieldOneOf,
 		})
 	}
 
@@ -156,12 +135,12 @@ func bindListRolesRequest(c *gin.Context) (RoleListFilter, error) {
 	if orderVal != "" && orderVal != "asc" && orderVal != "desc" {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "order",
-			Message: "VALIDATION_ONE_OF",
+			Message: apperr.FieldOneOf,
 		})
 	}
 
 	if len(fieldErrs) > 0 {
-		return RoleListFilter{}, apperr.Validation(dedupeSortFieldErrors(fieldErrs))
+		return RoleListFilter{}, apperr.Validation(fieldErrs)
 	}
 
 	return RoleListFilter{
@@ -179,69 +158,35 @@ func parseUUIDParam(c *gin.Context) (uuid.UUID, error) {
 	if err != nil || parsed == uuid.Nil {
 		return uuid.Nil, apperr.Validation([]apperr.FieldError{{
 			Field:   "id",
-			Message: "VALIDATION_UUID",
+			Message: apperr.FieldUUID,
 		}})
 	}
 	return parsed, nil
 }
 
-func extractActorAndMeta(c *gin.Context) (*uuid.UUID, RequestMeta) {
-	var actorID *uuid.UUID
+func extractActorAndMeta(c *gin.Context) (*uuid.UUID, string, RequestMeta) {
+	var (
+		actorID       *uuid.UUID
+		actorUsername string
+	)
 	if identity, ok := authctx.IdentityFromContext(c.Request.Context()); ok {
 		id := identity.UserID
 		actorID = &id
+		actorUsername = identity.Username
 	}
-	return actorID, RequestMeta{
+	return actorID, actorUsername, RequestMeta{
 		IPAddress: c.ClientIP(),
 		UserAgent: c.Request.UserAgent(),
 	}
 }
 
 func parseRoleQueryParams(c *gin.Context) (int, int, *bool, []apperr.FieldError) {
-	var (
-		page     = pagination.DefaultPage
-		pageSize = pagination.DefaultPageSize
-		isSystem *bool
-		errs     []apperr.FieldError
-	)
-	if raw, exists := c.GetQuery("page"); exists {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			val, err := strconv.Atoi(trimmed)
-			switch {
-			case err != nil:
-				errs = append(errs, apperr.FieldError{
-					Field:   "page",
-					Message: ErrCodeInvalidNumber,
-				})
-			case val < pagination.DefaultPage:
-				errs = append(errs, apperr.FieldError{
-					Field:   "page",
-					Message: "VALIDATION_DEFAULT",
-				})
-			default:
-				page = val
-			}
-		}
-	}
-	if raw, exists := c.GetQuery("pageSize"); exists {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			val, err := strconv.Atoi(trimmed)
-			switch {
-			case err != nil:
-				errs = append(errs, apperr.FieldError{
-					Field:   "pageSize",
-					Message: ErrCodeInvalidNumber,
-				})
-			case val < pagination.MinPageSize || val > pagination.MaxPageSize:
-				errs = append(errs, apperr.FieldError{
-					Field:   "pageSize",
-					Message: "VALIDATION_DEFAULT",
-				})
-			default:
-				pageSize = val
-			}
-		}
-	}
+	page, pageSize, errs := query.ParsePagination(c.Query("page"), c.Query("pageSize"), query.PaginationCodes{
+		InvalidNumber:   ErrCodeInvalidNumber,
+		InvalidPage:     apperr.FieldDefault,
+		InvalidPageSize: apperr.FieldDefault,
+	})
+	var isSystem *bool
 	if raw, exists := c.GetQuery("isSystem"); exists {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
 			parsed, err := parseStrictBool(trimmed)
@@ -256,27 +201,6 @@ func parseRoleQueryParams(c *gin.Context) (int, int, *bool, []apperr.FieldError)
 		}
 	}
 	return page, pageSize, isSystem, errs
-}
-
-func dedupeSortFieldErrors(errs []apperr.FieldError) []apperr.FieldError {
-	byField := make(map[string]apperr.FieldError, len(errs))
-	for _, fe := range errs {
-		if _, exists := byField[fe.Field]; !exists {
-			byField[fe.Field] = fe
-		}
-	}
-	out := make([]apperr.FieldError, 0, len(byField))
-	for _, fe := range byField {
-		out = append(out, fe)
-	}
-	slices.SortFunc(out, func(a, b apperr.FieldError) int {
-		return cmp.Compare(a.Field, b.Field)
-	})
-	return out
-}
-
-func isValidText(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
 func parseStrictBool(raw string) (bool, error) {

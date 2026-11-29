@@ -441,12 +441,12 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}
 
 	// DeleteMenu on dirA while leaf exists -> 409 MENUS_HAS_CHILDREN; after deleting leaf, dirA can stay for concurrency test.
-	if err := svc.DeleteMenu(t.Context(), dirA.ID, nil, access.RequestMeta{}); err == nil {
+	if err := svc.DeleteMenu(t.Context(), access.DeleteMenuInput{MenuID: dirA.ID}); err == nil {
 		t.Fatal("expected MENUS_HAS_CHILDREN")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Code != access.ErrCodeMenuHasChildren {
 		t.Fatalf("DeleteMenu(dirA with child) err = %v, want MENUS_HAS_CHILDREN", err)
 	}
-	if err := svc.DeleteMenu(t.Context(), leafID, nil, access.RequestMeta{}); err != nil {
+	if err := svc.DeleteMenu(t.Context(), access.DeleteMenuInput{MenuID: leafID}); err != nil {
 		t.Fatalf("DeleteMenu(leafID) err = %v", err)
 	}
 

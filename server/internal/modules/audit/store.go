@@ -12,6 +12,7 @@ import (
 
 	"tianshu/internal/modules/audit/internal/dbgen"
 	"tianshu/internal/platform/database"
+	"tianshu/internal/shared/query"
 )
 
 type store interface {
@@ -268,8 +269,6 @@ func mapAuditLogRow(row dbgen.AuditLog) Entry {
 	}
 }
 
-var ilikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
 func resolveActorUUID(id *uuid.UUID) (uuid.UUID, bool) {
 	if id == nil {
 		return uuid.Nil, false
@@ -296,5 +295,5 @@ func escapeILIKE(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	return ilikeEscaper.Replace(trimmed)
+	return query.EscapeILIKE(trimmed)
 }

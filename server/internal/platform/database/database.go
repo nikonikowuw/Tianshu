@@ -21,6 +21,7 @@ type txCtxKey struct{}
 
 type txState struct {
 	tx        pgx.Tx
+	readOnly  bool
 	mu        sync.Mutex
 	afterDone []func()
 }
@@ -91,14 +92,41 @@ func NewTxManager(pool *pgxpool.Pool) *TxManager {
 }
 
 // WithinTx executes fn inside a transaction stored in ctx.
-// If ctx already carries an active transaction, fn reuses it without starting a nested tx.
+// If ctx already carries an active read-write transaction, fn reuses it without starting a nested tx.
+// Calling WithinTx inside a read-only transaction (WithinReadTx) fails closed with an error.
 // Callbacks registered via AfterCommit run in FIFO order only after the outermost transaction commits.
 func (m *TxManager) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	if _, ok := txStateFromContext(ctx); ok {
+	return m.withinTxWithOptions(ctx, pgx.TxOptions{}, true, fn)
+}
+
+// WithinReadTx executes fn inside a REPEATABLE READ READ ONLY transaction stored in ctx
+// so multi-query read snapshots observe a consistent point-in-time view without acquiring row locks.
+// If ctx already carries an active transaction, fn reuses it without starting a nested tx.
+// Calling AfterCommit inside a read-only transaction panics to prevent silently dropped side effects.
+func (m *TxManager) WithinReadTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	return m.withinTxWithOptions(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	}, false, fn)
+}
+
+func (m *TxManager) withinTxWithOptions(
+	ctx context.Context,
+	opts pgx.TxOptions,
+	runHooks bool,
+	fn func(ctx context.Context) error,
+) error {
+	if state, ok := txStateFromContext(ctx); ok {
+		if state.readOnly && opts.AccessMode != pgx.ReadOnly {
+			return errors.New("cannot start read-write transaction inside a read-only transaction")
+		}
 		return fn(ctx)
 	}
+	if m == nil || m.pool == nil {
+		return errors.New("tx manager pool must not be nil")
+	}
 
-	tx, err := m.pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := m.pool.BeginTx(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
@@ -113,7 +141,10 @@ func (m *TxManager) WithinTx(ctx context.Context, fn func(ctx context.Context) e
 		_ = tx.Rollback(rbCtx)
 	}()
 
-	state := &txState{tx: tx}
+	state := &txState{
+		tx:       tx,
+		readOnly: opts.AccessMode == pgx.ReadOnly,
+	}
 	txCtx := context.WithValue(ctx, txCtxKey{}, state)
 	if err := fn(txCtx); err != nil {
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -130,17 +161,24 @@ func (m *TxManager) WithinTx(ctx context.Context, fn func(ctx context.Context) e
 	}
 	committed = true
 
-	state.runAfterCommit()
+	if runHooks {
+		state.runAfterCommit()
+	}
 	return nil
 }
 
-// AfterCommit schedules fn to run after the active transaction in ctx commits.
+// AfterCommit schedules fn to run after the active read-write transaction in ctx commits.
 // If ctx has no active transaction, fn runs immediately.
+// Calling AfterCommit inside a read-only transaction (WithinReadTx) panics because
+// read-only transactions never run commit side-effect hooks.
 func AfterCommit(ctx context.Context, fn func()) {
 	if fn == nil {
 		return
 	}
 	if state, ok := txStateFromContext(ctx); ok {
+		if state.readOnly {
+			panic("database.AfterCommit cannot be called inside a read-only transaction")
+		}
 		state.addAfterCommit(fn)
 		return
 	}

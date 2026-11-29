@@ -23,6 +23,7 @@ import (
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 	"tianshu/migrations"
 )
 
@@ -183,11 +184,11 @@ func (staticAccessStub) GetUserAccess(_ context.Context, _ uuid.UUID) (auth.User
 
 type recordingAuditStub struct {
 	mu      sync.Mutex
-	entries []auth.AuditEntry
+	entries []auditlog.Entry
 	failErr error
 }
 
-func (r *recordingAuditStub) Record(_ context.Context, entry auth.AuditEntry) error {
+func (r *recordingAuditStub) Record(_ context.Context, entry auditlog.Entry) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.failErr != nil {
@@ -203,7 +204,7 @@ func (r *recordingAuditStub) count() int {
 	return len(r.entries)
 }
 
-func newPGAuthService(t *testing.T, pool *pgxpool.Pool, auditRec auth.AuditRecorder) (*auth.Service, *security.PasswordHasher, *security.JWTManager) {
+func newPGAuthService(t *testing.T, pool *pgxpool.Pool, auditRec auditlog.Recorder) (*auth.Service, *security.PasswordHasher, *security.JWTManager) {
 	t.Helper()
 	hasher, err := security.NewPasswordHasher(security.Argon2Params{
 		MemoryKiB:   16 * 1024,
@@ -510,17 +511,25 @@ func TestAuthLoginRollbackSessionsLogoutAndCascadePostgres(t *testing.T) {
 	c1, _ := jwtMgr.Verify(l1.AccessToken)
 	c2, _ := jwtMgr.Verify(l2.AccessToken)
 
-	activeList, err := svc.ListActiveUserSessions(ctx, userID)
+	activeList, err := svc.ListProfileSessions(ctx, userID, c1.SessionID)
 	if err != nil || len(activeList) != 3 {
-		t.Fatalf("ListActiveUserSessions = (%d, %v), want (3, nil)", len(activeList), err)
+		t.Fatalf("ListProfileSessions = (%d, %v), want (3, nil)", len(activeList), err)
 	}
 
-	// Cross-user revoke is a no-op; own revoke succeeds.
-	if ok, err := svc.RevokeUserSession(ctx, uuid.Must(uuid.NewV7()), c2.SessionID); err != nil || ok {
-		t.Fatalf("cross-user RevokeUserSession = (%v, %v), want (false, nil)", ok, err)
+	// Cross-user revoke fails with 401; own revoke succeeds.
+	if err := svc.RevokeProfileSession(ctx, auth.RevokeSessionInput{
+		UserID:           uuid.Must(uuid.NewV7()),
+		CurrentSessionID: c1.SessionID,
+		SessionID:        c2.SessionID,
+	}); err == nil {
+		t.Fatal("expected cross-user RevokeProfileSession to fail")
 	}
-	if ok, err := svc.RevokeUserSession(ctx, userID, c2.SessionID); err != nil || !ok {
-		t.Fatalf("own RevokeUserSession = (%v, %v), want (true, nil)", ok, err)
+	if err := svc.RevokeProfileSession(ctx, auth.RevokeSessionInput{
+		UserID:           userID,
+		CurrentSessionID: c1.SessionID,
+		SessionID:        c2.SessionID,
+	}); err != nil {
+		t.Fatalf("own RevokeProfileSession error = %v", err)
 	}
 
 	// RevokeOtherUserSessions keeps c1 and revokes l3.
@@ -561,4 +570,151 @@ func TestAuthLoginRollbackSessionsLogoutAndCascadePostgres(t *testing.T) {
 	if remainSess != 0 || remainHist != 0 {
 		t.Fatalf("ON DELETE CASCADE failed: remaining sessions=%d history=%d", remainSess, remainHist)
 	}
+}
+
+func TestAuthConcurrentMutualSessionRevokePostgres(t *testing.T) {
+	pool := openAuthTestPool(t)
+	ctx := t.Context()
+	auditRec := &recordingAuditStub{}
+	svc, hasher, _ := newPGAuthService(t, pool, auditRec)
+
+	passwordHash, err := hasher.Hash("mutual-revoke-password-123")
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+	userID := uuid.Must(uuid.NewV7())
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, username, email, password_hash, display_name, status)
+		VALUES ($1, 'mutualuser', 'mutual@example.com', $2, 'Mutual User', 'active')
+	`, userID, passwordHash); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	insertSession := func(ip string) uuid.UUID {
+		t.Helper()
+		sid := uuid.Must(uuid.NewV7())
+		hash := security.HashTokenSHA256(sid.String())
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO user_sessions (id, user_id, refresh_token_hash, user_agent, ip_address, expires_at)
+			VALUES ($1, $2, $3, 'ConcurrentDevice', $4, $5)
+		`, sid, userID, hash, ip, time.Now().UTC().Add(time.Hour)); err != nil {
+			t.Fatalf("insert session: %v", err)
+		}
+		return sid
+	}
+
+	t.Run("concurrent RevokeProfileSession serializes without deadlock", func(t *testing.T) {
+		for round := 0; round < 20; round++ {
+			s1 := insertSession("10.0.1.1")
+			s2 := insertSession("10.0.1.2")
+
+			start := make(chan struct{})
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[0] = svc.RevokeProfileSession(ctx, auth.RevokeSessionInput{
+					UserID:           userID,
+					CurrentSessionID: s1,
+					SessionID:        s2,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[1] = svc.RevokeProfileSession(ctx, auth.RevokeSessionInput{
+					UserID:           userID,
+					CurrentSessionID: s2,
+					SessionID:        s1,
+				})
+			}()
+			close(start)
+			wg.Wait()
+
+			succeeded := 0
+			unauthorized := 0
+			for _, e := range errs {
+				if e == nil {
+					succeeded++
+					continue
+				}
+				if appErr, ok := apperr.As(e); ok && appErr.Status == http.StatusUnauthorized && appErr.Code == apperr.CodeUnauthorized {
+					unauthorized++
+					continue
+				}
+				t.Fatalf("round %d unexpected concurrent RevokeProfileSession error: %v", round, e)
+			}
+			if succeeded != 1 || unauthorized != 1 {
+				t.Fatalf("round %d outcomes: succeeded=%d unauthorized=%d errs=%v", round, succeeded, unauthorized, errs)
+			}
+			if err := svc.RevokeAllUserSessions(ctx, userID); err != nil {
+				t.Fatalf("round %d cleanup sessions: %v", round, err)
+			}
+		}
+	})
+
+	t.Run("concurrent RevokeOtherProfileSessions serializes without deadlock", func(t *testing.T) {
+		for round := 0; round < 20; round++ {
+			s1 := insertSession("10.0.2.1")
+			s2 := insertSession("10.0.2.2")
+
+			start := make(chan struct{})
+			counts := make([]int64, 2)
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				counts[0], errs[0] = svc.RevokeOtherProfileSessions(ctx, auth.RevokeOtherSessionsInput{
+					UserID:           userID,
+					CurrentSessionID: s1,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				counts[1], errs[1] = svc.RevokeOtherProfileSessions(ctx, auth.RevokeOtherSessionsInput{
+					UserID:           userID,
+					CurrentSessionID: s2,
+				})
+			}()
+			close(start)
+			wg.Wait()
+
+			succeeded := 0
+			unauthorized := 0
+			for i, e := range errs {
+				if e == nil {
+					if counts[i] != 1 {
+						t.Fatalf("round %d winner revoked %d, want 1", round, counts[i])
+					}
+					succeeded++
+					continue
+				}
+				if appErr, ok := apperr.As(e); ok && appErr.Status == http.StatusUnauthorized && appErr.Code == apperr.CodeUnauthorized {
+					unauthorized++
+					continue
+				}
+				t.Fatalf("round %d unexpected concurrent RevokeOtherProfileSessions error: %v", round, e)
+			}
+			if succeeded != 1 || unauthorized != 1 {
+				t.Fatalf("round %d outcomes: succeeded=%d unauthorized=%d errs=%v", round, succeeded, unauthorized, errs)
+			}
+
+			winnerSession := s1
+			if errs[0] != nil {
+				winnerSession = s2
+			}
+			active, err := svc.ListProfileSessions(ctx, userID, winnerSession)
+			if err != nil || len(active) != 1 || active[0].ID != winnerSession {
+				t.Fatalf("round %d surviving active sessions = (%+v, %v), want 1 session (%s)", round, active, err, winnerSession)
+			}
+			if err := svc.RevokeAllUserSessions(ctx, userID); err != nil {
+				t.Fatalf("round %d cleanup sessions: %v", round, err)
+			}
+		}
+	})
 }

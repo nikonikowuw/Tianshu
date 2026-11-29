@@ -14,6 +14,8 @@ idle_timeout = "60s"
 shutdown_timeout = "10s"
 trusted_proxies = []
 api_rate_limit = 300             # requests/minute per IP/user on /api/v1/* (0 disables)
+setup_rate_limit = 5             # requests/minute per IP on POST /api/v1/setup/init
+password_change_rate_limit = 5   # requests/minute per user on PUT /api/v1/profile/password
 max_request_body_bytes = 1048576 # 1 MiB limit for non-upload API requests (0 disables)
 
 [cors]
@@ -38,6 +40,7 @@ driver = "local" # local | s3
 local_root = "./data/uploads"
 max_file_size_bytes = 10485760   # 10 MiB
 max_avatar_size_bytes = 2097152  # 2 MiB
+upload_rate_limit = 20           # requests/minute per user on POST /api/v1/files*
 signed_url_ttl = "5m"
 signed_url_secret = ""           # optional >=32-byte dedicated secret; empty falls back to auth.jwt_secret
 allowed_mime_types = []          # optional extra MIME types beyond built-in allowlist
@@ -58,6 +61,8 @@ access_token_ttl = "15m"
 refresh_token_ttl = "168h"
 cookie_secure = false
 login_rate_limit = 5
+refresh_rate_limit = 30
+logout_rate_limit = 30
 session_retention_days = 7
 
 [bootstrap]

@@ -1,6 +1,6 @@
 # Backend Spec
 
-适用范围：`server/`（Go 服务）。当前已完成 `internal/platform/*`（含 Local/S3 多驱动存储与路由注册表）、`internal/shared/*`、`internal/webui`、`migrations/00001`–`00005`、`internal/app`、`access`（权限种子、RBAC 校验、`/roles` CRUD 与动态菜单树）、`identity`（用户 CRUD、超管/自我保护与 `/profile` 资料/头像/改密/活跃会话管理）、`setup`（首次初始化向导）、`auth`（登录/Refresh 轮换与重放检测/软冷却/JWT 中间件/过期会话清理 Janitor）、`audit`（不可变审计落库、敏感字段脱敏、分页筛选与保留期清理）、`files`（内容嗅探上传、头像纯 Go 重编码去 EXIF、短时签名 URL、头像 `FOR SHARE` 锁校验与双写补偿 Janitor）与 `dashboard`（`GET /api/v1/dashboard/summary` 实时聚合统计、UTC 趋势补零与近期审计动态）。
+适用范围：`server/`（Go 服务）。当前已完成 `internal/platform/*`（含 Local/S3 多驱动存储与路由注册表）、`internal/shared/*`、`internal/webui`、`migrations/00001`–`00005`、`internal/app`、`access`（权限种子、RBAC 校验、`/roles` CRUD 与动态菜单树）、`identity`（用户 CRUD、超管/自我保护与 `/profile` 资料/头像/改密）、`setup`（首次初始化向导）、`auth`（登录/Refresh 轮换与重放检测/软冷却/JWT 中间件/活跃会话管理 `/profile/sessions*`/过期会话清理 Janitor）、`audit`（不可变审计落库、敏感字段脱敏、分页筛选与保留期清理）、`files`（内容嗅探上传、头像纯 Go 重编码去 EXIF、短时签名 URL、头像 `FOR SHARE` 锁校验与双写补偿 Janitor）与 `dashboard`（`GET /api/v1/dashboard/summary` 实时聚合统计、UTC 趋势补零与近期审计动态）。
 
 | 文档 | 内容 | 何时读 |
 | --- | --- | --- |
@@ -17,8 +17,8 @@
 
 - 成功响应无信封；列表固定 `{ items, total, page, pageSize }`；空切片输出 `[]`。
 - 错误统一 `{ code, message, errors? }`；`request_id` 只走 `X-Request-Id` 响应头，错误体不重复；`errors` 只用于 HTTP `422`，禁止用 `200` 返回业务错误。
-- `service.go` 只返回 `apperr.Error`；`handler.go` 只 `c.Error(err)`；HTTP 状态与文案由 `ErrorHandler` 收口。
-- 所有写操作通过目标模块 `Service`；事务只在 `service.go` 用 `TxManager.WithinTx` 开启。
+- `service*.go` 只返回 `apperr.Error`；`handler.go` 只 `c.Error(err)`；HTTP 状态与文案由 `ErrorHandler` 收口。
+- 所有写操作通过目标模块 `Service`；事务只在 `service*.go` 用 `TxManager.WithinTx` / `WithinReadTx` 开启。
 - 密码 `argon2id`；Refresh Token 只存 SHA-256 哈希；Access Token 只放前端内存。
 - 所有数据库访问走 `sqlc` 参数化查询；动态排序字段必须白名单。
 - 前端构建产物通过 `internal/webui` 的 `//go:embed all:dist` 嵌入；不在 Go 代码里跨目录引用 `web/dist`。

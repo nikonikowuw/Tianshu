@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tianshu/internal/platform/httpserver"
+	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
 )
 
@@ -13,9 +14,10 @@ const uploadRateLimitPerMinute = 20
 
 // RoutePermissions bundles per-action permission middleware for the files HTTP routes.
 type RoutePermissions struct {
-	RequireRead   gin.HandlerFunc
-	RequireUpload gin.HandlerFunc
-	RequireDelete gin.HandlerFunc
+	RequireRead         gin.HandlerFunc
+	RequireUpload       gin.HandlerFunc
+	RequireDelete       gin.HandlerFunc
+	RequireActiveCaller gin.HandlerFunc
 }
 
 // RegisterPublicRoutes mounts HMAC-signed content delivery endpoints under rg (no Bearer token required).
@@ -26,7 +28,7 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 // RegisterRoutes mounts authenticated file management endpoints under rg.
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 	uploadRateLimit := httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
-		Limit:  uploadRateLimitPerMinute,
+		Limit:  h.svc.uploadRateLimit(),
 		Window: time.Minute,
 		KeyFunc: func(c *gin.Context) string {
 			if id, ok := authctx.IdentityFromContext(c.Request.Context()); ok {
@@ -38,11 +40,31 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 
 	g := rg.Group("/files")
 	g.GET("/config", h.uploadPolicy)
-	g.GET("", perms.RequireRead, h.list)
-	g.POST("", perms.RequireUpload, uploadRateLimit, h.upload)
-	g.POST("/avatar", uploadRateLimit, h.uploadAvatar)
-	g.GET("/:id", perms.RequireRead, h.get)
-	g.GET("/:id/content", perms.RequireRead, h.content)
-	g.POST("/:id/signed-url", perms.RequireRead, h.createSignedURL)
-	g.DELETE("/:id", perms.RequireDelete, h.deleteFile)
+	g.GET("", ensurePermGuard(perms.RequireRead), h.list)
+	g.POST("", ensurePermGuard(perms.RequireUpload), uploadRateLimit, h.upload)
+	g.POST("/avatar", uploadRateLimit, ensureActiveGuard(perms.RequireActiveCaller), h.uploadAvatar)
+	g.GET("/:id", ensurePermGuard(perms.RequireRead), h.get)
+	g.GET("/:id/content", ensurePermGuard(perms.RequireRead), h.content)
+	g.POST("/:id/signed-url", ensurePermGuard(perms.RequireRead), h.createSignedURL)
+	g.DELETE("/:id", ensurePermGuard(perms.RequireDelete), h.deleteFile)
+}
+
+func ensurePermGuard(fn gin.HandlerFunc) gin.HandlerFunc {
+	if fn != nil {
+		return fn
+	}
+	return func(c *gin.Context) {
+		_ = c.Error(apperr.Forbidden(apperr.CodeForbidden))
+		c.Abort()
+	}
+}
+
+func ensureActiveGuard(fn gin.HandlerFunc) gin.HandlerFunc {
+	if fn != nil {
+		return fn
+	}
+	return func(c *gin.Context) {
+		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+		c.Abort()
+	}
 }

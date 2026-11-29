@@ -18,7 +18,9 @@ import (
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
+	"tianshu/internal/shared/query"
 )
 
 type fakeUserRow struct {
@@ -459,26 +461,22 @@ func (f *fakeRoles) ReplaceUserRoles(_ context.Context, userID uuid.UUID, roleID
 	return nil
 }
 
+type fakeSessionEntry struct {
+	id uuid.UUID
+}
+
 type fakeSessions struct {
 	revoked      []uuid.UUID
-	activeByUser map[uuid.UUID][]UserSession
+	activeByUser map[uuid.UUID][]fakeSessionEntry
 }
 
 func newFakeSessions() *fakeSessions {
-	return &fakeSessions{activeByUser: make(map[uuid.UUID][]UserSession)}
+	return &fakeSessions{activeByUser: make(map[uuid.UUID][]fakeSessionEntry)}
 }
 
 func (f *fakeSessions) seedActive(userID uuid.UUID) uuid.UUID {
 	sid := uuid.Must(uuid.NewV7())
-	now := time.Now().UTC()
-	f.activeByUser[userID] = append(f.activeByUser[userID], UserSession{
-		ID:         sid,
-		IPAddress:  "127.0.0.1",
-		UserAgent:  "TestUA",
-		LastUsedAt: now,
-		CreatedAt:  now,
-		ExpiresAt:  now.Add(time.Hour),
-	})
+	f.activeByUser[userID] = append(f.activeByUser[userID], fakeSessionEntry{id: sid})
 	return sid
 }
 
@@ -488,13 +486,9 @@ func (f *fakeSessions) RevokeAllUserSessions(_ context.Context, userID uuid.UUID
 	return nil
 }
 
-func (f *fakeSessions) ListActiveUserSessions(_ context.Context, userID uuid.UUID) ([]UserSession, error) {
-	return slices.Clone(f.activeByUser[userID]), nil
-}
-
 func (f *fakeSessions) IsSessionActive(_ context.Context, userID, sessionID uuid.UUID) (bool, error) {
 	for _, s := range f.activeByUser[userID] {
-		if s.ID == sessionID {
+		if s.id == sessionID {
 			return true, nil
 		}
 	}
@@ -505,23 +499,12 @@ func (f *fakeSessions) LockActiveSessionForShare(ctx context.Context, userID, se
 	return f.IsSessionActive(ctx, userID, sessionID)
 }
 
-func (f *fakeSessions) RevokeUserSession(_ context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	items := f.activeByUser[userID]
-	for i, s := range items {
-		if s.ID == sessionID {
-			f.activeByUser[userID] = append(items[:i], items[i+1:]...)
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func (f *fakeSessions) RevokeOtherUserSessions(_ context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
 	items := f.activeByUser[userID]
-	kept := make([]UserSession, 0, 1)
+	kept := make([]fakeSessionEntry, 0, 1)
 	var removed int64
 	for _, s := range items {
-		if s.ID == keepSessionID {
+		if s.id == keepSessionID {
 			kept = append(kept, s)
 		} else {
 			removed++
@@ -561,10 +544,10 @@ func (f *fakeAvatarFiles) SignAvatarURL(_ context.Context, fileID uuid.UUID) (st
 }
 
 type fakeAudit struct {
-	entries []AuditEntry
+	entries []auditlog.Entry
 }
 
-func (f *fakeAudit) Record(_ context.Context, entry AuditEntry) error {
+func (f *fakeAudit) Record(_ context.Context, entry auditlog.Entry) error {
 	f.entries = append(f.entries, entry)
 	return nil
 }
@@ -673,8 +656,6 @@ func TestIdentityLocalesComplete(t *testing.T) {
 		ErrCodeProfileInvalidCurrentPassword,
 		ErrCodeProfilePasswordUnchanged,
 		ErrCodeProfileInvalidAvatar,
-		ErrCodeProfileSessionNotFound,
-		ErrCodeProfileCurrentSessionRevoke,
 	}
 	for _, key := range keys {
 		zh := bundle.Translate(i18n.LangZhCN, key, nil)
@@ -1421,17 +1402,17 @@ func TestServiceReadMethodsHelpersAndErrorNormalization(t *testing.T) {
 			t.Fatalf("normalizeUserSort('') = %q, want created_at", got)
 		}
 
-		var optNull optionalNullableString
+		var optNull query.OptionalNullableString
 		if err := json.Unmarshal([]byte(`null`), &optNull); err != nil || !optNull.Set || optNull.Value != nil {
 			t.Fatalf("UnmarshalJSON(null) = (%+v, %v)", optNull, err)
 		}
-		var optStr optionalNullableString
+		var optStr query.OptionalNullableString
 		if err := json.Unmarshal([]byte(`"abc"`), &optStr); err != nil || !optStr.Set || optStr.Value == nil || *optStr.Value != "abc" {
 			t.Fatalf("UnmarshalJSON(string) = (%+v, %v)", optStr, err)
 		}
-		var optBad optionalNullableString
+		var optBad query.OptionalNullableString
 		if err := json.Unmarshal([]byte(`123`), &optBad); err == nil {
-			t.Fatal("expected error unmarshaling number into optionalNullableString")
+			t.Fatal("expected error unmarshaling number into query.OptionalNullableString")
 		}
 	})
 }
@@ -1582,10 +1563,6 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 		assert403("GetProfile", err)
 		_, err = fx.svc.UpdateProfile(t.Context(), UpdateProfileInput{UserID: fx.mgrID, CurrentSessionID: fx.mgrSessID})
 		assert403("UpdateProfile", err)
-		_, err = fx.svc.ListProfileSessions(t.Context(), fx.mgrID, fx.mgrSessID)
-		assert403("ListProfileSessions", err)
-		_, err = fx.svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{UserID: fx.mgrID, CurrentSessionID: fx.mgrSessID})
-		assert403("RevokeOtherProfileSessions", err)
 
 		ts := time.Now().UTC()
 		fx.store.users[fx.mgrID].user.Status = StatusActive
@@ -1601,13 +1578,6 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 		}); !assertAppErrorCode(err, http.StatusUnauthorized, apperr.CodeUnauthorized) {
 			t.Fatalf("expected 401 on soft-deleted ChangePassword, got %v", err)
 		}
-		if err := fx.svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: fx.mgrSessID,
-			SessionID:        uuid.Must(uuid.NewV7()),
-		}); !assertAppErrorCode(err, http.StatusUnauthorized, apperr.CodeUnauthorized) {
-			t.Fatalf("expected 401 on soft-deleted RevokeProfileSession, got %v", err)
-		}
 	})
 
 	t.Run("change password verifies old password, forbids unchanged, and revokes other sessions", func(t *testing.T) {
@@ -1615,11 +1585,10 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 		curSess := fx.mgrSessID
 		otherSess1 := uuid.Must(uuid.NewV7())
 		otherSess2 := uuid.Must(uuid.NewV7())
-		now := time.Now().UTC()
-		fx.sessions.activeByUser[fx.mgrID] = []UserSession{
-			{ID: otherSess1, IPAddress: "10.0.0.2", UserAgent: "Other1", LastUsedAt: now.Add(-time.Minute), CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour)},
-			{ID: curSess, IPAddress: "10.0.0.1", UserAgent: "Current", LastUsedAt: now.Add(-2 * time.Minute), CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour)},
-			{ID: otherSess2, IPAddress: "10.0.0.3", UserAgent: "Other2", LastUsedAt: now.Add(-3 * time.Minute), CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour)},
+		fx.sessions.activeByUser[fx.mgrID] = []fakeSessionEntry{
+			{id: otherSess1},
+			{id: curSess},
+			{id: otherSess2},
 		}
 
 		// Empty currentPassword or invalid newPassword length fails 422 validation before verifying hash.
@@ -1691,7 +1660,7 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 		if fx.store.users[fx.mgrID].passwordHash != "hash:new-password-456" {
 			t.Fatalf("passwordHash not updated: %q", fx.store.users[fx.mgrID].passwordHash)
 		}
-		if len(fx.sessions.activeByUser[fx.mgrID]) != 1 || fx.sessions.activeByUser[fx.mgrID][0].ID != curSess {
+		if len(fx.sessions.activeByUser[fx.mgrID]) != 1 || fx.sessions.activeByUser[fx.mgrID][0].id != curSess {
 			t.Fatalf("expected only current session retained, got %+v", fx.sessions.activeByUser[fx.mgrID])
 		}
 		okAudit := fx.audit.entries[len(fx.audit.entries)-1]
@@ -1703,8 +1672,8 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 		// revokeOtherSessions=false keeps other sessions intact.
 		keepFalse := false
 		extraSess := uuid.Must(uuid.NewV7())
-		fx.sessions.activeByUser[fx.mgrID] = append(fx.sessions.activeByUser[fx.mgrID], UserSession{
-			ID: extraSess, IPAddress: "10.0.0.4", UserAgent: "Extra", LastUsedAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		fx.sessions.activeByUser[fx.mgrID] = append(fx.sessions.activeByUser[fx.mgrID], fakeSessionEntry{
+			id: extraSess,
 		})
 		res2, err := fx.svc.ChangePassword(t.Context(), ChangePasswordInput{
 			UserID:              fx.mgrID,
@@ -1718,111 +1687,6 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 		}
 		if len(fx.sessions.activeByUser[fx.mgrID]) != 2 {
 			t.Fatalf("expected 2 sessions preserved, got %d", len(fx.sessions.activeByUser[fx.mgrID]))
-		}
-	})
-
-	t.Run("sessions list pins current first and guards self/foreign revocation", func(t *testing.T) {
-		fx := newTestFixture(t)
-		curSess := fx.mgrSessID
-		other1 := uuid.Must(uuid.NewV7())
-		other2 := uuid.Must(uuid.NewV7())
-		now := time.Now().UTC()
-		fx.sessions.activeByUser[fx.mgrID] = []UserSession{
-			{ID: other1, IPAddress: "10.0.0.10", UserAgent: "Other1", LastUsedAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
-			{ID: curSess, IPAddress: "10.0.0.11", UserAgent: "Cur", LastUsedAt: now.Add(-time.Minute), CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
-			{ID: other2, IPAddress: "10.0.0.12", UserAgent: "Other2", LastUsedAt: now.Add(-2 * time.Minute), CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
-		}
-
-		list, err := fx.svc.ListProfileSessions(t.Context(), fx.mgrID, curSess)
-		if err != nil {
-			t.Fatalf("ListProfileSessions: %v", err)
-		}
-		if len(list) != 3 || !list[0].IsCurrent || list[0].ID != curSess {
-			t.Fatalf("expected current session pinned first, got %+v", list)
-		}
-
-		// Revoking current session is forbidden (409).
-		err = fx.svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: curSess,
-			SessionID:        curSess,
-		})
-		if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusConflict || appErr.Code != ErrCodeProfileCurrentSessionRevoke {
-			t.Fatalf("expected 409 %s, got %v", ErrCodeProfileCurrentSessionRevoke, err)
-		}
-
-		// Revoking nil session ID or unknown/foreign session returns 404.
-		for _, targetSess := range []uuid.UUID{uuid.Nil, uuid.Must(uuid.NewV7())} {
-			err = fx.svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
-				UserID:           fx.mgrID,
-				CurrentSessionID: curSess,
-				SessionID:        targetSess,
-			})
-			if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusNotFound || appErr.Code != ErrCodeProfileSessionNotFound {
-				t.Fatalf("expected 404 %s for session %s, got %v", ErrCodeProfileSessionNotFound, targetSess, err)
-			}
-		}
-
-		// Revoking another own session succeeds and records audit.
-		if err := fx.svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: curSess,
-			SessionID:        other1,
-		}); err != nil {
-			t.Fatalf("RevokeProfileSession(other1): %v", err)
-		}
-		revAudit := fx.audit.entries[len(fx.audit.entries)-1]
-		if revAudit.Action != auditActionProfileSessionRevoke || revAudit.ResourceID != other1.String() {
-			t.Fatalf("expected %s audit for %s, got %+v", auditActionProfileSessionRevoke, other1, revAudit)
-		}
-
-		// RevokeOtherProfileSessions revokes remaining non-current session (other2), and a second call with 0 remaining writes no audit.
-		revoked, err := fx.svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: curSess,
-		})
-		if err != nil || revoked != 1 {
-			t.Fatalf("RevokeOtherProfileSessions = (%d, %v), want (1, nil)", revoked, err)
-		}
-		auditCountBeforeZero := len(fx.audit.entries)
-		if revokedZero, err := fx.svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: curSess,
-		}); err != nil || revokedZero != 0 || len(fx.audit.entries) != auditCountBeforeZero {
-			t.Fatalf("RevokeOtherProfileSessions(0) = (revoked=%d, err=%v, auditDelta=%d), want (0, nil, 0)", revokedZero, err, len(fx.audit.entries)-auditCountBeforeZero)
-		}
-
-		// A revoked session must receive 401 and cannot revoke the remaining active session.
-		if err := fx.svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: other1,
-			SessionID:        curSess,
-		}); err == nil {
-			t.Fatal("expected 401 when revoked session tries to revoke active session")
-		} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusUnauthorized {
-			t.Fatalf("expected 401, got %v", err)
-		}
-		if _, err := fx.svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: other1,
-		}); err == nil {
-			t.Fatal("expected 401 when revoked session tries bulk revoke")
-		} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusUnauthorized {
-			t.Fatalf("expected 401, got %v", err)
-		}
-		if len(fx.sessions.activeByUser[fx.mgrID]) != 1 || fx.sessions.activeByUser[fx.mgrID][0].ID != curSess {
-			t.Fatalf("legitimate session must remain untouched, got %+v", fx.sessions.activeByUser[fx.mgrID])
-		}
-
-		// Disabled account receives 403 AUTH_ACCOUNT_DISABLED even when targeting its own session ID.
-		fx.store.users[fx.mgrID].user.Status = StatusDisabled
-		err = fx.svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
-			UserID:           fx.mgrID,
-			CurrentSessionID: curSess,
-			SessionID:        curSess,
-		})
-		if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusForbidden || appErr.Code != errCodeAccountDisabled {
-			t.Fatalf("disabled account self-revoke = %v, want 403 %s", err, errCodeAccountDisabled)
 		}
 	})
 
@@ -1894,40 +1758,19 @@ func TestProfileUpdateChangePasswordAndSessions(t *testing.T) {
 			t.Fatalf("concurrent soft-delete race = %v, want 401", err)
 		}
 	})
-}
 
-func TestEnsureActiveCaller(t *testing.T) {
-	t.Run("accepts active user with active session", func(t *testing.T) {
+	t.Run("nil tx runner fails closed with 500 INTERNAL_ERROR", func(t *testing.T) {
 		fx := newTestFixture(t)
-		if err := fx.svc.EnsureActiveCaller(t.Context(), fx.mgrID, fx.mgrSessID); err != nil {
-			t.Fatalf("EnsureActiveCaller() error = %v", err)
-		}
-	})
-
-	t.Run("rejects missing user, nil session, inactive session, and disabled user", func(t *testing.T) {
-		fx := newTestFixture(t)
-
-		if err := fx.svc.EnsureActiveCaller(t.Context(), uuid.Nil, fx.mgrSessID); !assertAppErrorStatus(err, http.StatusUnauthorized) {
-			t.Fatalf("nil user err = %v, want 401", err)
-		}
-		if err := fx.svc.EnsureActiveCaller(t.Context(), uuid.New(), fx.mgrSessID); !assertAppErrorStatus(err, http.StatusUnauthorized) {
-			t.Fatalf("missing user err = %v, want 401", err)
-		}
-		noSessSvc := newServiceWithStore(fx.store, fx.hasher, ServiceDeps{Tx: simTx{}})
-		if err := noSessSvc.EnsureActiveCaller(t.Context(), fx.mgrID, fx.mgrSessID); !assertAppErrorCode(err, http.StatusInternalServerError, apperr.CodeInternal) {
-			t.Fatalf("nil sessions manager err = %v, want 500", err)
-		}
-		if err := fx.svc.EnsureActiveCaller(t.Context(), fx.mgrID, uuid.Nil); !assertAppErrorStatus(err, http.StatusUnauthorized) {
-			t.Fatalf("nil session err = %v, want 401", err)
-		}
-		if err := fx.svc.EnsureActiveCaller(t.Context(), fx.mgrID, uuid.New()); !assertAppErrorStatus(err, http.StatusUnauthorized) {
-			t.Fatalf("revoked/unknown session err = %v, want 401", err)
-		}
-
-		fx.store.users[fx.mgrID].user.Status = StatusDisabled
-		err := fx.svc.EnsureActiveCaller(t.Context(), fx.mgrID, fx.mgrSessID)
-		if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusForbidden || appErr.Code != errCodeAccountDisabled {
-			t.Fatalf("disabled user err = %v, want 403 %s", err, errCodeAccountDisabled)
+		nilTxSvc := newServiceWithStore(fx.store, fx.hasher, ServiceDeps{
+			Roles:    fx.roles,
+			Sessions: fx.sessions,
+			Audit:    fx.audit,
+		})
+		if _, err := nilTxSvc.UpdateProfile(t.Context(), UpdateProfileInput{
+			UserID:           fx.mgrID,
+			CurrentSessionID: fx.mgrSessID,
+		}); !assertAppErrorCode(err, http.StatusInternalServerError, apperr.CodeInternal) {
+			t.Fatalf("UpdateProfile(nil tx) err = %v, want 500 INTERNAL_ERROR", err)
 		}
 	})
 }

@@ -2,29 +2,23 @@ package access
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/google/uuid"
+	"tianshu/internal/platform/cache"
+	"tianshu/internal/platform/i18n"
+	"tianshu/internal/shared/auditlog"
 )
 
-// AuditRecorder persists security/business audit events without importing the audit module.
-type AuditRecorder interface {
-	Record(ctx context.Context, entry AuditEntry) error
+// TxRunner executes fn inside a database transaction propagated via ctx.
+type TxRunner interface {
+	WithinTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
-// AuditEntry is the minimal audit payload produced by the access module.
-type AuditEntry struct {
-	ActorID       *uuid.UUID
-	ActorUsername string
-	Action        string
-	Resource      string
-	ResourceID    string
-	Status        string
-	IPAddress     string
-	UserAgent     string
-	Metadata      map[string]any
-}
-
-// ActorResolver resolves a user's username for audit snapshots without importing the identity module.
-type ActorResolver interface {
-	GetUsername(ctx context.Context, userID uuid.UUID) (string, error)
+// ServiceDeps holds optional cross-cutting dependencies for access.Service.
+type ServiceDeps struct {
+	Tx    TxRunner
+	Cache cache.Cache
+	I18n  *i18n.Bundle
+	Audit auditlog.Recorder
+	Log   *slog.Logger
 }

@@ -32,6 +32,7 @@ var (
 type AccessTokenClaims struct {
 	UserID    uuid.UUID
 	SessionID uuid.UUID
+	Username  string
 	IssuedAt  time.Time
 	ExpiresAt time.Time
 }
@@ -42,12 +43,13 @@ type jwtHeader struct {
 }
 
 type jwtPayload struct {
-	Sub string `json:"sub"`
-	Sid string `json:"sid"`
-	Iss string `json:"iss"`
-	Aud string `json:"aud"`
-	Iat int64  `json:"iat"`
-	Exp int64  `json:"exp"`
+	Sub   string `json:"sub"`
+	Sid   string `json:"sid"`
+	Uname string `json:"uname,omitempty"`
+	Iss   string `json:"iss"`
+	Aud   string `json:"aud"`
+	Iat   int64  `json:"iat"`
+	Exp   int64  `json:"exp"`
 }
 
 // JWTManager signs and verifies HS256 access tokens with fixed algorithm, issuer, and audience.
@@ -72,8 +74,8 @@ func NewJWTManager(secret string, ttl time.Duration) (*JWTManager, error) {
 	}, nil
 }
 
-// Sign issues a signed HS256 JWT for userID and sessionID.
-func (m *JWTManager) Sign(userID, sessionID uuid.UUID) (string, time.Time, error) {
+// SignWithUsername issues a signed HS256 JWT carrying userID, sessionID, and an immutable username claim.
+func (m *JWTManager) SignWithUsername(userID, sessionID uuid.UUID, username string) (string, time.Time, error) {
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return "", time.Time{}, errors.New("userID and sessionID must not be nil")
 	}
@@ -89,12 +91,13 @@ func (m *JWTManager) Sign(userID, sessionID uuid.UUID) (string, time.Time, error
 		return "", time.Time{}, fmt.Errorf("marshal jwt header: %w", err)
 	}
 	payloadBytes, err := json.Marshal(jwtPayload{
-		Sub: userID.String(),
-		Sid: sessionID.String(),
-		Iss: jwtIssuer,
-		Aud: jwtAudience,
-		Iat: now.Unix(),
-		Exp: exp.Unix(),
+		Sub:   userID.String(),
+		Sid:   sessionID.String(),
+		Uname: strings.TrimSpace(username),
+		Iss:   jwtIssuer,
+		Aud:   jwtAudience,
+		Iat:   now.Unix(),
+		Exp:   exp.Unix(),
 	})
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("marshal jwt payload: %w", err)
@@ -171,6 +174,7 @@ func (m *JWTManager) Verify(token string) (AccessTokenClaims, error) {
 	return AccessTokenClaims{
 		UserID:    userID,
 		SessionID: sessionID,
+		Username:  strings.TrimSpace(payload.Uname),
 		IssuedAt:  iat,
 		ExpiresAt: exp,
 	}, nil

@@ -18,6 +18,7 @@ import (
 
 	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/platform/i18n"
+	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/storage"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
@@ -28,7 +29,7 @@ func newTestFilesEngine(
 	perms map[string]bool,
 	maxFileBytes int64,
 	avatarRefs fakeAvatarRefs,
-	extraDeps ...func(*ServiceDeps),
+	activeCallerErr ...*error,
 ) (*gin.Engine, *Service, uuid.UUID) {
 	t.Helper()
 
@@ -62,14 +63,13 @@ func newTestFilesEngine(
 
 	actorID := uuid.Must(uuid.NewV7())
 	sessionID := uuid.Must(uuid.NewV7())
+	st := newFakeFileStore()
 	deps := ServiceDeps{
+		Tx:        &fakeTxRunner{store: st},
 		Actors:    fakeActors{names: map[uuid.UUID]string{actorID: "tester"}},
 		AvatarRef: avatarRefs,
 	}
-	for _, fn := range extraDeps {
-		fn(&deps)
-	}
-	svc := newServiceWithStore(newFakeFileStore(), reg, ServiceConfig{
+	svc := newServiceWithStore(st, reg, ServiceConfig{
 		MaxFileSizeBytes:   maxFileBytes,
 		MaxAvatarSizeBytes: 2 << 20,
 		SignedURLSecret:    "contract-test-secret-at-least-32-bytes",
@@ -106,10 +106,22 @@ func newTestFilesEngine(
 		}
 	}
 
+	var callerErrPtr *error
+	if len(activeCallerErr) > 0 {
+		callerErrPtr = activeCallerErr[0]
+	}
 	handler.RegisterRoutes(authed, RoutePermissions{
 		RequireRead:   requirePerm("files:read"),
 		RequireUpload: requirePerm("files:upload"),
 		RequireDelete: requirePerm("files:delete"),
+		RequireActiveCaller: func(c *gin.Context) {
+			if callerErrPtr != nil && *callerErrPtr != nil {
+				_ = c.Error(*callerErrPtr)
+				c.Abort()
+				return
+			}
+			c.Next()
+		},
 	})
 
 	return engine, svc, actorID
@@ -312,6 +324,8 @@ func TestFilesHTTPContracts(t *testing.T) {
 		"q=%ff",
 		"mimeType=image/png%00",
 		"mimeType=" + strings.Repeat("a", maxMIMETypeFilterLen+1),
+		"category=" + strings.Repeat("image,", maxMultiFilterRawItems+1),
+		"driver=" + strings.Repeat("local,", maxMultiFilterRawItems+1),
 	} {
 		qReq := httptest.NewRequest(http.MethodGet, "/api/v1/files?"+rawQuery, nil)
 		qReq.Header.Set("Authorization", "Bearer test-token")
@@ -629,15 +643,13 @@ func TestFormatContentDispositionRFC8187(t *testing.T) {
 }
 
 func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
-	caller := &fakeAvatarCaller{}
+	var callerErr error
 	// Read-only user gets 403 on upload and delete, but can upload own avatar.
 	engine, _, _ := newTestFilesEngine(t, map[string]bool{
 		"files:read":   true,
 		"files:upload": false,
 		"files:delete": false,
-	}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, func(d *ServiceDeps) {
-		d.AvatarCaller = caller
-	})
+	}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, &callerErr)
 
 	upReq := makeMultipartFileRequest(t, "/api/v1/files", "file", "a.txt", []byte("hello"))
 	rec := httptest.NewRecorder()
@@ -679,9 +691,7 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 
 	// Avatar endpoint rejects corrupt images (400 FILES_INVALID_IMAGE), non-images (400 FILES_TYPE_NOT_ALLOWED),
 	// and revoked/inactive sessions (401).
-	avatarErrEngine, _, _ := newTestFilesEngine(t, map[string]bool{}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, func(d *ServiceDeps) {
-		d.AvatarCaller = caller
-	})
+	avatarErrEngine, _, _ := newTestFilesEngine(t, map[string]bool{}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, &callerErr)
 	corruptReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "bad.png", makePNGBytes(t, 16, 16)[:20])
 	rec = httptest.NewRecorder()
 	avatarErrEngine.ServeHTTP(rec, corruptReq)
@@ -696,14 +706,14 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 		t.Fatalf("pdf avatar status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	caller.err = apperr.Unauthorized(apperr.CodeUnauthorized)
+	callerErr = apperr.Unauthorized(apperr.CodeUnauthorized)
 	revokedReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", makePNGBytes(t, 16, 16))
 	rec = httptest.NewRecorder()
 	avatarErrEngine.ServeHTTP(rec, revokedReq)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked session avatar upload status=%d, want 401", rec.Code)
 	}
-	caller.err = nil
+	callerErr = nil
 
 	// Avatar endpoint allows authenticated active user without files:upload and enforces 20/min limit.
 	pngBytes := makePNGBytes(t, 16, 16)
@@ -722,4 +732,147 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 	if overRec.Code != http.StatusTooManyRequests || overRec.Header().Get("Retry-After") == "" {
 		t.Fatalf("21st upload status=%d retryAfter=%q, want 429", overRec.Code, overRec.Header().Get("Retry-After"))
 	}
+}
+
+func TestAvatarRouteNilGuardFailsClosedAndRateLimitPrecedesActiveCheck(t *testing.T) {
+	bundle, err := i18n.NewBundle()
+	if err != nil {
+		t.Fatalf("NewBundle: %v", err)
+	}
+	if err := bundle.RegisterFS("files", LocalesFS, "locales"); err != nil {
+		t.Fatalf("RegisterFS: %v", err)
+	}
+	localStore, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocal: %v", err)
+	}
+	reg, err := storage.NewRegistry(storage.DriverLocal, localStore)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	st := newFakeFileStore()
+	actorID := uuid.Must(uuid.NewV7())
+	sessionID := uuid.Must(uuid.NewV7())
+	pngBytes := makePNGBytes(t, 16, 16)
+
+	t.Run("nil RequireActiveCaller fails closed with 401", func(t *testing.T) {
+		engine, err := httpserver.NewEngine(httpserver.Options{Env: "test", I18n: bundle})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		svc := newServiceWithStore(st, reg, ServiceConfig{
+			MaxFileSizeBytes:   1 << 20,
+			MaxAvatarSizeBytes: 2 << 20,
+			SignedURLSecret:    "contract-test-secret-at-least-32-bytes",
+		}, ServiceDeps{Tx: &fakeTxRunner{store: st}})
+		h := NewHandler(svc)
+		authed := engine.Group("/api/v1")
+		authed.Use(func(c *gin.Context) {
+			c.Request = c.Request.WithContext(authctx.WithIdentity(c.Request.Context(), authctx.Identity{
+				UserID:    actorID,
+				SessionID: sessionID,
+				Username:  "tester",
+			}))
+			c.Next()
+		})
+		h.RegisterRoutes(authed, RoutePermissions{})
+
+		req := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), apperr.CodeUnauthorized) {
+			t.Fatalf("nil RequireActiveCaller status=%d body=%s, want 401 UNAUTHORIZED", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("upload rate limit runs before RequireActiveCaller DB check", func(t *testing.T) {
+		engine, err := httpserver.NewEngine(httpserver.Options{Env: "test", I18n: bundle})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		svc := newServiceWithStore(st, reg, ServiceConfig{
+			MaxFileSizeBytes:   1 << 20,
+			MaxAvatarSizeBytes: 2 << 20,
+			SignedURLSecret:    "contract-test-secret-at-least-32-bytes",
+			UploadRateLimit:    2,
+		}, ServiceDeps{Tx: &fakeTxRunner{store: st}})
+		h := NewHandler(svc)
+		activeCalls := 0
+		authed := engine.Group("/api/v1")
+		authed.Use(func(c *gin.Context) {
+			c.Request = c.Request.WithContext(authctx.WithIdentity(c.Request.Context(), authctx.Identity{
+				UserID:    actorID,
+				SessionID: sessionID,
+				Username:  "tester",
+			}))
+			c.Next()
+		})
+		h.RegisterRoutes(authed, RoutePermissions{
+			RequireActiveCaller: func(c *gin.Context) {
+				activeCalls++
+				_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+				c.Abort()
+			},
+		})
+
+		for i := 0; i < 2; i++ {
+			req := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("request #%d status=%d, want 401", i+1, rec.Code)
+			}
+		}
+		req := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("3rd request status=%d, want 429 RATE_LIMITED before RequireActiveCaller", rec.Code)
+		}
+		if activeCalls != 2 {
+			t.Fatalf("RequireActiveCaller called %d times, want 2 (rate limit must precede DB check)", activeCalls)
+		}
+	})
+
+	t.Run("nil permission middlewares fail closed with 403 AUTH_FORBIDDEN", func(t *testing.T) {
+		engine, err := httpserver.NewEngine(httpserver.Options{
+			Env:    "test",
+			Logger: logger.New("test", "error", io.Discard),
+			I18n:   bundle,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		svc := newServiceWithStore(st, reg, ServiceConfig{
+			MaxFileSizeBytes:   1 << 20,
+			MaxAvatarSizeBytes: 2 << 20,
+			SignedURLSecret:    "contract-test-secret-at-least-32-bytes",
+		}, ServiceDeps{Tx: &fakeTxRunner{store: st}})
+		h := NewHandler(svc)
+		authed := engine.Group("/api/v1")
+		h.RegisterRoutes(authed, RoutePermissions{})
+
+		fileID := uuid.Must(uuid.NewV7()).String()
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/v1/files"},
+			{http.MethodPost, "/api/v1/files"},
+			{http.MethodGet, "/api/v1/files/" + fileID},
+			{http.MethodGet, "/api/v1/files/" + fileID + "/content"},
+			{http.MethodPost, "/api/v1/files/" + fileID + "/signed-url"},
+			{http.MethodDelete, "/api/v1/files/" + fileID},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s status = %d, want 403 AUTH_FORBIDDEN (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), apperr.CodeForbidden) {
+				t.Fatalf("%s %s body = %s, want %s", tc.method, tc.path, rec.Body.String(), apperr.CodeForbidden)
+			}
+		}
+	})
 }

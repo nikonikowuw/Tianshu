@@ -312,9 +312,9 @@ func TestRequireAuthTokenErrorsAndLocaleContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewJWTManager(wrong): %v", err)
 	}
-	wrongSecretToken, _, err := wrongMgr.Sign(uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()))
+	wrongSecretToken, _, err := wrongMgr.SignWithUsername(uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), "wrong")
 	if err != nil {
-		t.Fatalf("Sign(wrong): %v", err)
+		t.Fatalf("SignWithUsername(wrong): %v", err)
 	}
 
 	// Mint an alg=none token.
@@ -630,5 +630,316 @@ func TestAuthLoginRateLimitConfigurable(t *testing.T) {
 	retryAfter, err := strconv.Atoi(rec.Header().Get("Retry-After"))
 	if err != nil || retryAfter <= 0 {
 		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestAuthRefreshAndLogoutRateLimitConfigurable(t *testing.T) {
+	svc, _, _, _ := newTestAuthHarness(t)
+	svc.cfg.RefreshRateLimit = 2
+	svc.cfg.LogoutRateLimit = 2
+	engine := newTestAuthEngine(t, svc, []string{"https://app.example.com"})
+
+	for _, tc := range []struct {
+		name     string
+		path     string
+		wantCode int
+		ip       string
+	}{
+		{name: "refresh", path: "/api/v1/auth/refresh", wantCode: http.StatusUnauthorized, ip: "198.51.100.89:42001"},
+		{name: "logout", path: "/api/v1/auth/logout", wantCode: http.StatusNoContent, ip: "198.51.100.90:42002"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			post := func() *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+				req.Header.Set("Origin", "https://app.example.com")
+				req.RemoteAddr = tc.ip
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				return rec
+			}
+			for i := range 2 {
+				if rec := post(); rec.Code != tc.wantCode {
+					t.Fatalf("%s attempt %d status = %d, want %d (body=%s)", tc.name, i+1, rec.Code, tc.wantCode, rec.Body.String())
+				}
+			}
+			limited := post()
+			assertErrorContract(t, limited, http.StatusTooManyRequests, apperr.CodeRateLimited)
+			retryAfter, err := strconv.Atoi(limited.Header().Get("Retry-After"))
+			if err != nil || retryAfter <= 0 {
+				t.Fatalf("%s Retry-After = %q, want positive integer seconds", tc.name, limited.Header().Get("Retry-After"))
+			}
+		})
+	}
+}
+
+func TestAuthProfileSessionsHTTPContract(t *testing.T) {
+	svc, _, idProvider, _ := newTestAuthHarness(t)
+	engine := newTestAuthEngine(t, svc, nil)
+
+	var adminID uuid.UUID
+	for id := range idProvider.users {
+		adminID = id
+	}
+
+	loginAs := func(ua string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"identifier":"admin","password":"correct-password-123"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", ua)
+		req.RemoteAddr = "198.51.100.10:12345"
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			AccessToken string `json:"accessToken"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode login: %v", err)
+		}
+		return body.AccessToken
+	}
+
+	tok1 := loginAs("CurUA")
+	tok2 := loginAs("OtherUA-1")
+	tok3 := loginAs("OtherUA-2")
+	claims1, err := svc.jwt.Verify(tok1)
+	if err != nil {
+		t.Fatalf("Verify(tok1): %v", err)
+	}
+	claims2, err := svc.jwt.Verify(tok2)
+	if err != nil {
+		t.Fatalf("Verify(tok2): %v", err)
+	}
+
+	doReq := func(method, path, lang, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if lang != "" {
+			req.Header.Set("Accept-Language", lang)
+		}
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 401 when unauthenticated.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/profile/sessions"},
+		{http.MethodDelete, "/api/v1/profile/sessions"},
+		{http.MethodDelete, "/api/v1/profile/sessions/" + claims2.SessionID.String()},
+	} {
+		rec := doReq(tc.method, tc.path, "en-US", "")
+		assertErrorContract(t, rec, http.StatusUnauthorized, apperr.CodeUnauthorized)
+	}
+
+	// Seed a second active user with an active session to verify HTTP IDOR isolation.
+	bobID := uuid.Must(uuid.NewV7())
+	adminRec := idProvider.users[adminID]
+	idProvider.users[bobID] = UserCredentials{
+		User: User{
+			ID:          bobID,
+			Username:    "bob",
+			Email:       "bob@example.com",
+			DisplayName: "Bob",
+			Status:      userStatusActive,
+		},
+		PasswordHash: adminRec.PasswordHash,
+	}
+	loginAsUser := func(identifier, ua string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"identifier":"`+identifier+`","password":"correct-password-123"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", ua)
+		req.RemoteAddr = "198.51.100.11:12345"
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login(%s) status = %d, body = %s", identifier, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			AccessToken string `json:"accessToken"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode login(%s): %v", identifier, err)
+		}
+		return body.AccessToken
+	}
+	bobTok := loginAsUser("bob", "BobUA")
+	bobClaims, err := svc.jwt.Verify(bobTok)
+	if err != nil {
+		t.Fatalf("Verify(bobTok): %v", err)
+	}
+
+	// GET /profile/sessions returns 3 sessions with current first and excludes bob's session.
+	rec := doReq(http.MethodGet, "/api/v1/profile/sessions", "en-US", tok1)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /profile/sessions = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Items []struct {
+			ID        string `json:"id"`
+			UserAgent string `json:"userAgent"`
+			IsCurrent bool   `json:"isCurrent"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if len(list.Items) != 3 || !list.Items[0].IsCurrent || list.Items[0].ID != claims1.SessionID.String() {
+		t.Fatalf("unexpected sessions list: %+v", list)
+	}
+	for _, item := range list.Items {
+		if item.ID == bobClaims.SessionID.String() {
+			t.Fatalf("GET /profile/sessions leaked bob's session %s", bobClaims.SessionID)
+		}
+	}
+
+	// Invalid or nil UUID returns 422; unknown or another user's UUID returns 404; current session returns 409 bilingual.
+	assertErrorContract(t, doReq(http.MethodDelete, "/api/v1/profile/sessions/not-a-uuid", "en-US", tok1), http.StatusUnprocessableEntity, apperr.CodeValidationFailed)
+	assertErrorContract(t, doReq(http.MethodDelete, "/api/v1/profile/sessions/"+uuid.Nil.String(), "en-US", tok1), http.StatusUnprocessableEntity, apperr.CodeValidationFailed)
+	assertErrorContract(t, doReq(http.MethodDelete, "/api/v1/profile/sessions/"+uuid.Must(uuid.NewV7()).String(), "en-US", tok1), http.StatusNotFound, ErrCodeProfileSessionNotFound)
+	assertErrorContract(t, doReq(http.MethodDelete, "/api/v1/profile/sessions/"+bobClaims.SessionID.String(), "en-US", tok1), http.StatusNotFound, ErrCodeProfileSessionNotFound)
+
+	zhConflict := assertErrorContract(t, doReq(http.MethodDelete, "/api/v1/profile/sessions/"+claims1.SessionID.String(), "zh-CN", tok1), http.StatusConflict, ErrCodeProfileCurrentSessionRevoke)
+	enConflict := assertErrorContract(t, doReq(http.MethodDelete, "/api/v1/profile/sessions/"+claims1.SessionID.String(), "en-US", tok1), http.StatusConflict, ErrCodeProfileCurrentSessionRevoke)
+	if zhConflict["message"] == enConflict["message"] {
+		t.Fatalf("expected bilingual conflict messages, got zh=%q en=%q", zhConflict["message"], enConflict["message"])
+	}
+
+	// Single session revoke returns 204 with empty body.
+	rec = doReq(http.MethodDelete, "/api/v1/profile/sessions/"+claims2.SessionID.String(), "en-US", tok1)
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("DELETE single session = (%d, len=%d), want (204, 0), body=%s", rec.Code, rec.Body.Len(), rec.Body.String())
+	}
+
+	// Revoked session (tok2) is rejected with 401 across all 3 session endpoints.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/profile/sessions"},
+		{http.MethodDelete, "/api/v1/profile/sessions"},
+		{http.MethodDelete, "/api/v1/profile/sessions/" + claims1.SessionID.String()},
+	} {
+		assertErrorContract(t, doReq(tc.method, tc.path, "en-US", tok2), http.StatusUnauthorized, apperr.CodeUnauthorized)
+	}
+
+	// Bulk revoke returns 200 {"revokedSessions": 1}, revoking tok3, then {"revokedSessions": 0}.
+	rec = doReq(http.MethodDelete, "/api/v1/profile/sessions", "en-US", tok1)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE other sessions = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var bulk struct {
+		RevokedSessions int64 `json:"revokedSessions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bulk); err != nil || bulk.RevokedSessions != 1 {
+		t.Fatalf("expected revokedSessions=1, got %+v err=%v", bulk, err)
+	}
+	assertErrorContract(t, doReq(http.MethodGet, "/api/v1/profile/sessions", "en-US", tok3), http.StatusUnauthorized, apperr.CodeUnauthorized)
+	// Bob's active session must remain untouched after admin's bulk revoke.
+	if bobRec := doReq(http.MethodGet, "/api/v1/profile/sessions", "en-US", bobTok); bobRec.Code != http.StatusOK {
+		t.Fatalf("bob GET /profile/sessions after admin bulk revoke = %d, body=%s", bobRec.Code, bobRec.Body.String())
+	}
+
+	rec = doReq(http.MethodDelete, "/api/v1/profile/sessions", "en-US", tok1)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second DELETE other sessions = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bulk); err != nil || bulk.RevokedSessions != 0 {
+		t.Fatalf("expected revokedSessions=0, got %+v err=%v", bulk, err)
+	}
+
+	// Disabled account returns 403 AUTH_ACCOUNT_DISABLED across all 3 endpoints (including revoking current session).
+	userRec := idProvider.users[adminID]
+	userRec.User.Status = userStatusDisabled
+	idProvider.users[adminID] = userRec
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/profile/sessions"},
+		{http.MethodDelete, "/api/v1/profile/sessions"},
+		{http.MethodDelete, "/api/v1/profile/sessions/" + claims1.SessionID.String()},
+	} {
+		assertErrorContract(t, doReq(tc.method, tc.path, "en-US", tok1), http.StatusForbidden, ErrCodeAccountDisabled)
+	}
+}
+
+func TestRequireActiveCallerMiddleware(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	bundle, err := i18n.NewBundle()
+	if err != nil {
+		t.Fatalf("NewBundle: %v", err)
+	}
+	_ = bundle.RegisterFS("auth", LocalesFS, "locales")
+	_ = bundle.Validate()
+
+	newEngine := func(mw ...gin.HandlerFunc) *gin.Engine {
+		r, engineErr := httpserver.NewEngine(httpserver.Options{
+			Env:    "test",
+			Logger: logger.New("test", "error", io.Discard),
+			I18n:   bundle,
+		})
+		if engineErr != nil {
+			t.Fatalf("NewEngine: %v", engineErr)
+		}
+		r.GET("/ping", append(mw, func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		})...)
+		return r
+	}
+
+	// Missing identity in context -> 401.
+	rec := httptest.NewRecorder()
+	newEngine(RequireActiveCaller(nil)).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing identity status = %d, want 401", rec.Code)
+	}
+
+	// Nil service fails closed with 500.
+	svc, _, idProvider, _ := newTestAuthHarness(t)
+	userID := uuid.Must(uuid.NewV7())
+	sessID := uuid.Must(uuid.NewV7())
+	tok, _, err := svc.jwt.SignWithUsername(userID, sessID, "tester")
+	if err != nil {
+		t.Fatalf("SignWithUsername: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec = httptest.NewRecorder()
+	newEngine(RequireAuth(svc.jwt), RequireActiveCaller(nil)).ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("nil service status = %d, want 500", rec.Code)
+	}
+
+	// Active user + active session passes; disabled user returns 403 AUTH_ACCOUNT_DISABLED.
+	loginRes, err := svc.Login(t.Context(), LoginInput{Identifier: "admin", Password: "correct-password-123"})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	okReq := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	okReq.Header.Set("Authorization", "Bearer "+loginRes.AccessToken)
+	rec = httptest.NewRecorder()
+	newEngine(RequireAuth(svc.jwt), RequireActiveCaller(svc)).ServeHTTP(rec, okReq)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("active caller status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	for id, u := range idProvider.users {
+		u.User.Status = userStatusDisabled
+		idProvider.users[id] = u
+	}
+	disabledReq := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	disabledReq.Header.Set("Authorization", "Bearer "+loginRes.AccessToken)
+	rec = httptest.NewRecorder()
+	newEngine(RequireAuth(svc.jwt), RequireActiveCaller(svc)).ServeHTTP(rec, disabledReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled caller status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
 }

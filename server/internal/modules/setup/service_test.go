@@ -17,6 +17,7 @@ import (
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 )
 
 type fakeIdentity struct {
@@ -67,10 +68,10 @@ func (fakeTx) WithinTx(ctx context.Context, fn func(ctx context.Context) error) 
 
 type fakeAudit struct {
 	mu      sync.Mutex
-	entries []setup.AuditEntry
+	entries []auditlog.Entry
 }
 
-func (f *fakeAudit) Record(_ context.Context, entry setup.AuditEntry) error {
+func (f *fakeAudit) Record(_ context.Context, entry auditlog.Entry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.entries = append(f.entries, entry)
@@ -81,7 +82,13 @@ func TestSetupInitConcurrencyAndIdempotency(t *testing.T) {
 	idStore := &fakeIdentity{}
 	roles := newFakeRoles()
 	auditRec := &fakeAudit{}
-	svc := setup.NewService(idStore, roles, fakeTx{}, auditRec, logger.New("test", "error", io.Discard))
+	svc := setup.NewService(setup.ServiceDeps{
+		Identity: idStore,
+		Roles:    roles,
+		Tx:       fakeTx{},
+		Audit:    auditRec,
+		Log:      logger.New("test", "error", io.Discard),
+	})
 
 	st, err := svc.Status(t.Context())
 	if err != nil {
@@ -140,7 +147,13 @@ func TestBootstrapFromEnvIsIdempotent(t *testing.T) {
 	idStore := &fakeIdentity{}
 	roles := newFakeRoles()
 	auditRec := &fakeAudit{}
-	svc := setup.NewService(idStore, roles, fakeTx{}, auditRec, logger.New("test", "error", io.Discard))
+	svc := setup.NewService(setup.ServiceDeps{
+		Identity: idStore,
+		Roles:    roles,
+		Tx:       fakeTx{},
+		Audit:    auditRec,
+		Log:      logger.New("test", "error", io.Discard),
+	})
 
 	cfg := config.BootstrapConfig{
 		AdminUsername: "admin",
@@ -167,6 +180,48 @@ func TestBootstrapFromEnvIsIdempotent(t *testing.T) {
 	}
 	if len(auditRec.entries) != 1 {
 		t.Fatalf("audit entries count = %d, want 1 after no-op bootstrap", len(auditRec.entries))
+	}
+
+	// Missing required dependencies must fail closed with 500 INTERNAL_ERROR.
+	nilTxSvc := setup.NewService(setup.ServiceDeps{
+		Identity: idStore,
+		Roles:    roles,
+		Audit:    auditRec,
+		Log:      logger.New("test", "error", io.Discard),
+	})
+	if _, err := nilTxSvc.Init(t.Context(), setup.InitInput{
+		Username: "admin2",
+		Email:    "admin2@example.com",
+		Password: "pass1234",
+	}); err == nil {
+		t.Fatal("expected Init with nil TxRunner to fail")
+	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusInternalServerError || appErr.Code != apperr.CodeInternal {
+		t.Fatalf("Init(nil tx) err = %v, want 500 INTERNAL_ERROR", err)
+	}
+
+	nilIdentitySvc := setup.NewService(setup.ServiceDeps{
+		Roles: roles,
+		Tx:    fakeTx{},
+	})
+	if _, err := nilIdentitySvc.Status(t.Context()); err == nil {
+		t.Fatal("expected Status with nil IdentityManager to fail")
+	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusInternalServerError || appErr.Code != apperr.CodeInternal {
+		t.Fatalf("Status(nil identity) err = %v, want 500 INTERNAL_ERROR", err)
+	}
+	if _, err := nilIdentitySvc.Init(t.Context(), setup.InitInput{Username: "admin2", Email: "admin2@example.com", Password: "pass1234"}); err == nil {
+		t.Fatal("expected Init with nil IdentityManager to fail")
+	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusInternalServerError || appErr.Code != apperr.CodeInternal {
+		t.Fatalf("Init(nil identity) err = %v, want 500 INTERNAL_ERROR", err)
+	}
+
+	nilRolesSvc := setup.NewService(setup.ServiceDeps{
+		Identity: idStore,
+		Tx:       fakeTx{},
+	})
+	if _, err := nilRolesSvc.Init(t.Context(), setup.InitInput{Username: "admin2", Email: "admin2@example.com", Password: "pass1234"}); err == nil {
+		t.Fatal("expected Init with nil RoleAssigner to fail")
+	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusInternalServerError || appErr.Code != apperr.CodeInternal {
+		t.Fatalf("Init(nil roles) err = %v, want 500 INTERNAL_ERROR", err)
 	}
 }
 

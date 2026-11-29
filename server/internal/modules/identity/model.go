@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
 )
 
@@ -99,11 +100,8 @@ type CreateInitialAdminInput struct {
 	Password    string
 }
 
-// RequestMeta carries caller network metadata for audit records.
-type RequestMeta struct {
-	IPAddress string
-	UserAgent string
-}
+// RequestMeta aliases the shared caller network metadata for audit records.
+type RequestMeta = auditlog.RequestMeta
 
 // UserListFilter defines query constraints for paginated user listing.
 type UserListFilter struct {
@@ -174,19 +172,4 @@ type ChangePasswordInput struct {
 // ChangePasswordResult reports the side effects of a password change.
 type ChangePasswordResult struct {
 	RevokedSessions int64
-}
-
-// RevokeSessionInput defines parameters for revoking a single active session owned by the caller.
-type RevokeSessionInput struct {
-	UserID           uuid.UUID
-	CurrentSessionID uuid.UUID
-	SessionID        uuid.UUID
-	Meta             RequestMeta
-}
-
-// RevokeOtherSessionsInput defines parameters for revoking all non-current active sessions owned by the caller.
-type RevokeOtherSessionsInput struct {
-	UserID           uuid.UUID
-	CurrentSessionID uuid.UUID
-	Meta             RequestMeta
 }

@@ -31,7 +31,7 @@ func TestDashboardHTTPRoutesContract(t *testing.T) {
 			{Date: "2026-11-27", Logins: 2, Operations: 3, Failures: 1},
 		},
 	}
-	svc := newServiceWithStore(st)
+	svc := newServiceWithStore(st, st)
 	svc.now = func() time.Time { return fixedNow }
 
 	bundle, err := i18n.NewBundle()

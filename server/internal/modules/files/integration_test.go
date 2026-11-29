@@ -24,22 +24,13 @@ import (
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/storage"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
 	"tianshu/migrations"
 )
 
 type pgTestActors struct {
 	pool *pgxpool.Pool
-}
-
-func (a pgTestActors) GetUsername(ctx context.Context, userID uuid.UUID) (string, error) {
-	var username string
-	err := database.Executor(ctx, a.pool).QueryRow(
-		ctx,
-		`SELECT username FROM users WHERE id = $1 AND deleted_at IS NULL`,
-		userID,
-	).Scan(&username)
-	return username, err
 }
 
 func (a pgTestActors) ListUsernamesByIDs(ctx context.Context, userIDs []uuid.UUID) (map[uuid.UUID]string, error) {
@@ -91,7 +82,7 @@ func (a *pgTestAudit) setFail(err error) {
 	a.fail = err
 }
 
-func (a *pgTestAudit) Record(ctx context.Context, entry files.AuditEntry) error {
+func (a *pgTestAudit) Record(ctx context.Context, entry auditlog.Entry) error {
 	a.mu.Lock()
 	fail := a.fail
 	a.mu.Unlock()

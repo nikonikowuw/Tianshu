@@ -3,7 +3,6 @@ package identity
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +13,7 @@ import (
 
 	"tianshu/internal/modules/identity/internal/dbgen"
 	"tianshu/internal/platform/database"
+	"tianshu/internal/shared/query"
 )
 
 type listUsersQuery struct {
@@ -451,10 +451,8 @@ func mapUserUniqueConflict(err error) error {
 	return nil
 }
 
-var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
 func escapeLikePattern(s string) string {
-	return likeEscaper.Replace(s)
+	return query.EscapeILIKE(s)
 }
 
 func nonNilStrings(in []string) []string {

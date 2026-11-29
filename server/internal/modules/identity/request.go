@@ -1,8 +1,6 @@
 package identity
 
 import (
-	"encoding/json"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -12,6 +10,7 @@ import (
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/pagination"
+	"tianshu/internal/shared/query"
 )
 
 const (
@@ -19,25 +18,6 @@ const (
 	maxMultiFilterItems    = 20
 	maxMultiFilterRawItems = 100
 )
-
-type optionalNullableString struct {
-	Set   bool
-	Value *string
-}
-
-func (o *optionalNullableString) UnmarshalJSON(data []byte) error {
-	o.Set = true
-	if string(data) == "null" {
-		o.Value = nil
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	o.Value = &s
-	return nil
-}
 
 type createUserRequest struct {
 	Username    string   `json:"username" binding:"required,min=3,max=64"`
@@ -57,9 +37,9 @@ type updateUserRequest struct {
 }
 
 type updateProfileRequest struct {
-	Email        *string                `json:"email" binding:"omitempty,email,max=255"`
-	DisplayName  *string                `json:"displayName" binding:"omitempty,max=100"`
-	AvatarFileID optionalNullableString `json:"avatarFileId"`
+	Email        *string                      `json:"email" binding:"omitempty,email,max=255"`
+	DisplayName  *string                      `json:"displayName" binding:"omitempty,max=100"`
+	AvatarFileID query.OptionalNullableString `json:"avatarFileId"`
 }
 
 type changePasswordRequest struct {
@@ -71,7 +51,10 @@ type changePasswordRequest struct {
 func bindListUsersRequest(c *gin.Context) (UserListFilter, error) {
 	var fieldErrs []apperr.FieldError
 
-	page, pageSize, pageErrs := parseListPagination(c)
+	page, pageSize, pageErrs := query.ParsePagination(c.Query("page"), c.Query("pageSize"), query.PaginationCodes{
+		InvalidPage:     ErrCodeInvalidPage,
+		InvalidPageSize: ErrCodeInvalidPageSize,
+	})
 	fieldErrs = append(fieldErrs, pageErrs...)
 
 	q, qErr := parseListSearchQuery(c.Query("q"))
@@ -102,23 +85,10 @@ func bindListUsersRequest(c *gin.Context) (UserListFilter, error) {
 	}, nil
 }
 
-func parseListPagination(c *gin.Context) (int, int, []apperr.FieldError) {
-	var fieldErrs []apperr.FieldError
-	page, pageOK := parseOptionalInt(c.Query("page"), pagination.DefaultPage)
-	if !pageOK || page < pagination.DefaultPage {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "page", Message: ErrCodeInvalidPage})
-	}
-	pageSize, pageSizeOK := parseOptionalInt(c.Query("pageSize"), pagination.DefaultPageSize)
-	if !pageSizeOK || pageSize < pagination.MinPageSize || pageSize > pagination.MaxPageSize {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "pageSize", Message: ErrCodeInvalidPageSize})
-	}
-	return page, pageSize, fieldErrs
-}
-
 func parseListSearchQuery(raw string) (string, *apperr.FieldError) {
 	q := strings.TrimSpace(raw)
-	if !isValidText(q) {
-		return "", &apperr.FieldError{Field: "q", Message: "VALIDATION_DEFAULT"}
+	if !query.IsValidText(q) {
+		return "", &apperr.FieldError{Field: "q", Message: apperr.FieldDefault}
 	}
 	if utf8.RuneCountInString(q) > maxSearchQueryRunes {
 		return "", &apperr.FieldError{Field: "q", Message: ErrCodeQueryTooLong}
@@ -130,25 +100,13 @@ func parseListSortOrder(c *gin.Context) (string, string, []apperr.FieldError) {
 	var fieldErrs []apperr.FieldError
 	sortBy := strings.TrimSpace(c.Query("sort"))
 	if sortBy != "" && !isAllowedUserSort(sortBy) {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "sort", Message: "VALIDATION_ONE_OF"})
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "sort", Message: apperr.FieldOneOf})
 	}
 	order := strings.ToLower(strings.TrimSpace(c.Query("order")))
 	if order != "" && order != "asc" && order != "desc" {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "order", Message: "VALIDATION_ONE_OF"})
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "order", Message: apperr.FieldOneOf})
 	}
 	return sortBy, order, fieldErrs
-}
-
-func parseOptionalInt(raw string, fallback int) (int, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fallback, true
-	}
-	v, err := strconv.Atoi(trimmed)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
 }
 
 func parseStatusQuery(raw []string) ([]string, *apperr.FieldError) {
@@ -187,7 +145,7 @@ func parseRoleIDQuery(raw []string) ([]uuid.UUID, *apperr.FieldError) {
 		}
 		parsed, err := uuid.Parse(trimmed)
 		if err != nil || parsed == uuid.Nil {
-			return nil, &apperr.FieldError{Field: "roleId", Message: "VALIDATION_UUID"}
+			return nil, &apperr.FieldError{Field: "roleId", Message: apperr.FieldUUID}
 		}
 		if _, exists := seen[parsed]; exists {
 			continue
@@ -204,10 +162,10 @@ func parseRoleIDQuery(raw []string) ([]uuid.UUID, *apperr.FieldError) {
 func parseIDParam(c *gin.Context) (uuid.UUID, error) {
 	raw := strings.TrimSpace(c.Param("id"))
 	parsed, err := uuid.Parse(raw)
-	if err != nil {
+	if err != nil || parsed == uuid.Nil {
 		return uuid.Nil, apperr.Validation([]apperr.FieldError{{
 			Field:   "id",
-			Message: "VALIDATION_UUID",
+			Message: apperr.FieldUUID,
 		}})
 	}
 	return parsed, nil
@@ -236,7 +194,7 @@ func extractAuthIdentityAndMeta(c *gin.Context) (authctx.Identity, RequestMeta, 
 	}, ok
 }
 
-func parseOptionalAvatarFileID(opt optionalNullableString) (*uuid.UUID, bool, error) {
+func parseOptionalAvatarFileID(opt query.OptionalNullableString) (*uuid.UUID, bool, error) {
 	if !opt.Set {
 		return nil, false, nil
 	}

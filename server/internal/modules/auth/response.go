@@ -34,6 +34,24 @@ type meResponse struct {
 	Permissions []string         `json:"permissions"`
 }
 
+type sessionResponse struct {
+	ID         string `json:"id"`
+	IPAddress  string `json:"ipAddress"`
+	UserAgent  string `json:"userAgent"`
+	IsCurrent  bool   `json:"isCurrent"`
+	LastUsedAt string `json:"lastUsedAt"`
+	CreatedAt  string `json:"createdAt"`
+	ExpiresAt  string `json:"expiresAt"`
+}
+
+type sessionsListResponse struct {
+	Items []sessionResponse `json:"items"`
+}
+
+type revokeOtherSessionsResponse struct {
+	RevokedSessions int64 `json:"revokedSessions"`
+}
+
 func toAuthUserResponse(u User) authUserResponse {
 	var avatarFileID *string
 	if u.AvatarFileID != nil && *u.AvatarFileID != uuid.Nil {
@@ -73,4 +91,20 @@ func toMeResponse(res MeResult) meResponse {
 		Roles:       nonNilStrings(res.Roles),
 		Permissions: nonNilStrings(res.Permissions),
 	}
+}
+
+func toSessionsListResponse(sessions []ActiveSession) sessionsListResponse {
+	items := make([]sessionResponse, 0, len(sessions))
+	for _, s := range sessions {
+		items = append(items, sessionResponse{
+			ID:         s.ID.String(),
+			IPAddress:  s.IPAddress,
+			UserAgent:  s.UserAgent,
+			IsCurrent:  s.IsCurrent,
+			LastUsedAt: s.LastUsedAt.UTC().Format(time.RFC3339),
+			CreatedAt:  s.CreatedAt.UTC().Format(time.RFC3339),
+			ExpiresAt:  s.ExpiresAt.UTC().Format(time.RFC3339),
+		})
+	}
+	return sessionsListResponse{Items: items}
 }

@@ -27,16 +27,16 @@ func TestJWTManagerSignAndVerify(t *testing.T) {
 	userID := uuid.Must(uuid.NewV7())
 	sessionID := uuid.Must(uuid.NewV7())
 
-	if _, _, err := mgr.Sign(uuid.Nil, sessionID); err == nil {
+	if _, _, err := mgr.SignWithUsername(uuid.Nil, sessionID, "alice"); err == nil {
 		t.Fatal("expected error when signing nil userID")
 	}
-	if _, _, err := mgr.Sign(userID, uuid.Nil); err == nil {
+	if _, _, err := mgr.SignWithUsername(userID, uuid.Nil, "alice"); err == nil {
 		t.Fatal("expected error when signing nil sessionID")
 	}
 
-	token, exp, err := mgr.Sign(userID, sessionID)
+	token, exp, err := mgr.SignWithUsername(userID, sessionID, "")
 	if err != nil {
-		t.Fatalf("Sign() error = %v", err)
+		t.Fatalf("SignWithUsername(empty) error = %v", err)
 	}
 	if exp.Before(time.Now()) {
 		t.Fatalf("expected future expiration, got %v", exp)
@@ -46,8 +46,20 @@ func TestJWTManagerSignAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}
-	if claims.UserID != userID || claims.SessionID != sessionID {
-		t.Fatalf("claims = %+v, want user=%s session=%s", claims, userID, sessionID)
+	if claims.UserID != userID || claims.SessionID != sessionID || claims.Username != "" {
+		t.Fatalf("claims = %+v, want user=%s session=%s empty username", claims, userID, sessionID)
+	}
+
+	userToken, _, err := mgr.SignWithUsername(userID, sessionID, "alice")
+	if err != nil {
+		t.Fatalf("SignWithUsername() error = %v", err)
+	}
+	userClaims, err := mgr.Verify(userToken)
+	if err != nil {
+		t.Fatalf("Verify(userToken) error = %v", err)
+	}
+	if userClaims.UserID != userID || userClaims.SessionID != sessionID || userClaims.Username != "alice" {
+		t.Fatalf("userClaims = %+v, want username=alice", userClaims)
 	}
 
 	// Malformed token segment counts must fail.

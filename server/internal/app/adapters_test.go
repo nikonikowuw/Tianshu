@@ -8,8 +8,10 @@ import (
 	"github.com/google/uuid"
 
 	"tianshu/internal/modules/access"
+	"tianshu/internal/modules/auth"
 	"tianshu/internal/modules/files"
 	"tianshu/internal/modules/identity"
+	"tianshu/internal/modules/setup"
 	"tianshu/internal/shared/apperr"
 )
 
@@ -57,7 +59,7 @@ func TestToIdentityRoleRefsPreservesFields(t *testing.T) {
 	}
 }
 
-func TestLateBoundAdaptersRejectNilServices(t *testing.T) {
+func TestAdaptersRejectNilServices(t *testing.T) {
 	ctx := t.Context()
 	uid := uuid.New()
 	sid := uuid.New()
@@ -83,14 +85,10 @@ func TestLateBoundAdaptersRejectNilServices(t *testing.T) {
 
 	sessionAdapter := &identitySessionAdapter{}
 	assertInternal(t, "RevokeAllUserSessions", sessionAdapter.RevokeAllUserSessions(ctx, uid))
-	_, err = sessionAdapter.ListActiveUserSessions(ctx, uid)
-	assertInternal(t, "ListActiveUserSessions", err)
 	_, err = sessionAdapter.IsSessionActive(ctx, uid, sid)
 	assertInternal(t, "IsSessionActive", err)
 	_, err = sessionAdapter.LockActiveSessionForShare(ctx, uid, sid)
 	assertInternal(t, "LockActiveSessionForShare", err)
-	_, err = sessionAdapter.RevokeUserSession(ctx, uid, sid)
-	assertInternal(t, "RevokeUserSession", err)
 	_, err = sessionAdapter.RevokeOtherUserSessions(ctx, uid, sid)
 	assertInternal(t, "RevokeOtherUserSessions", err)
 
@@ -103,28 +101,28 @@ func TestLateBoundAdaptersRejectNilServices(t *testing.T) {
 	_, err = signerAdapter.SignAvatarURL(ctx, uid)
 	assertInternal(t, "authAvatarSignerAdapter.SignAvatarURL", err)
 
-	callerAdapter := &filesAvatarCallerAdapter{}
-	assertInternal(t, "EnsureActiveAvatarCaller", callerAdapter.EnsureActiveAvatarCaller(ctx, uid, sid))
+	setupAdapter := &setupIdentityAdapter{}
+	_, err = setupAdapter.CountUsers(ctx)
+	assertInternal(t, "setupIdentityAdapter.CountUsers", err)
+	_, err = setupAdapter.CreateInitialAdmin(ctx, setup.CreateAdminParams{})
+	assertInternal(t, "setupIdentityAdapter.CreateInitialAdmin", err)
 
-	auditAdapter := &identityAuditAdapter{}
-	assertInternal(t, "identityAuditAdapter.Record", auditAdapter.Record(ctx, identity.AuditEntry{}))
-}
+	authIDAdapter := &authIdentityAdapter{}
+	_, err = authIDAdapter.GetAuthCredentials(ctx, "admin")
+	assertInternal(t, "authIdentityAdapter.GetAuthCredentials", err)
+	_, err = authIDAdapter.GetByID(ctx, uid)
+	assertInternal(t, "authIdentityAdapter.GetByID", err)
+	assertInternal(t, "authIdentityAdapter.CompleteLogin", authIDAdapter.CompleteLogin(ctx, auth.CompleteLoginInput{UserID: uid}))
 
-func TestFilesAvatarCallerAdapterDelegatesValidation(t *testing.T) {
-	// With nil identity userID, EnsureActiveCaller rejects with 401 before touching DB.
-	svc := identity.NewService(nil, nil)
-	adapter := &filesAvatarCallerAdapter{svc: svc}
+	authAccAdapter := &authAccessAdapter{}
+	_, err = authAccAdapter.GetUserAccess(ctx, uid)
+	assertInternal(t, "authAccessAdapter.GetUserAccess", err)
 
-	err := adapter.EnsureActiveAvatarCaller(t.Context(), uuid.Nil, uuid.New())
-	appErr, ok := apperr.As(err)
-	if !ok || appErr.Status != http.StatusUnauthorized {
-		t.Fatalf("EnsureActiveAvatarCaller(nil user) err = %v, want 401", err)
-	}
+	actorAdapter := &filesActorAdapter{}
+	_, err = actorAdapter.ListUsernamesByIDs(ctx, []uuid.UUID{uid})
+	assertInternal(t, "filesActorAdapter.ListUsernamesByIDs", err)
 
-	// With non-nil userID and missing SessionManager, EnsureActiveCaller fails closed with 500.
-	err = adapter.EnsureActiveAvatarCaller(t.Context(), uuid.New(), uuid.New())
-	appErr, ok = apperr.As(err)
-	if !ok || appErr.Status != http.StatusInternalServerError {
-		t.Fatalf("EnsureActiveAvatarCaller(unwired sessions) err = %v, want 500", err)
-	}
+	avatarRefAdapter := &filesAvatarRefAdapter{}
+	_, err = avatarRefAdapter.IsAvatarFileInUse(ctx, uid)
+	assertInternal(t, "filesAvatarRefAdapter.IsAvatarFileInUse", err)
 }

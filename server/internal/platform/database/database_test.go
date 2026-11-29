@@ -89,6 +89,31 @@ func TestNewPoolValidationAndFallbackHelpers(t *testing.T) {
 	if exec := database.Executor(t.Context(), nil); exec != nil {
 		t.Fatalf("Executor with nil pool outside tx = %v, want nil", exec)
 	}
+
+	var nilMgr *database.TxManager
+	for _, tc := range []struct {
+		name string
+		mgr  *database.TxManager
+	}{
+		{"nil receiver", nilMgr},
+		{"nil pool", database.NewTxManager(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			if err := tc.mgr.WithinTx(t.Context(), func(context.Context) error {
+				called = true
+				return nil
+			}); err == nil || called {
+				t.Fatalf("WithinTx(%s) = (err=%v, called=%v), want error and called=false", tc.name, err, called)
+			}
+			if err := tc.mgr.WithinReadTx(t.Context(), func(context.Context) error {
+				called = true
+				return nil
+			}); err == nil || called {
+				t.Fatalf("WithinReadTx(%s) = (err=%v, called=%v), want error and called=false", tc.name, err, called)
+			}
+		})
+	}
 }
 
 func openIsolatedTestPool(t *testing.T) (*pgxpool.Pool, string) {
@@ -318,6 +343,113 @@ DROP TABLE items;
 		want := []string{"tx1-enter", "tx1-exit", "tx2-enter"}
 		if !slices.Equal(events, want) {
 			t.Fatalf("advisory lock sequence = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("WithinReadTx enforces repeatable-read read-only snapshot", func(t *testing.T) {
+		var snapshotCount int
+		err := txMgr.WithinReadTx(ctx, func(readCtx context.Context) error {
+			if _, ok := database.TxFromContext(readCtx); !ok {
+				t.Fatal("expected active tx in readCtx")
+			}
+			// Concurrent write committed on pool must not leak into repeatable-read snapshot.
+			if err := database.Executor(readCtx, pool).QueryRow(readCtx, "SELECT count(*) FROM items").Scan(&snapshotCount); err != nil {
+				return err
+			}
+			if _, err := pool.Exec(ctx, "INSERT INTO items(name) VALUES ($1)", "outside-read-tx"); err != nil {
+				return err
+			}
+			var secondCount int
+			if err := database.Executor(readCtx, pool).QueryRow(readCtx, "SELECT count(*) FROM items").Scan(&secondCount); err != nil {
+				return err
+			}
+			if secondCount != snapshotCount {
+				t.Fatalf("repeatable read saw changed count: %d -> %d", snapshotCount, secondCount)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithinReadTx() error = %v", err)
+		}
+
+		// Attempting writes inside READ ONLY tx must fail.
+		err = txMgr.WithinReadTx(ctx, func(readCtx context.Context) error {
+			_, writeErr := database.Executor(readCtx, pool).Exec(readCtx, "INSERT INTO items(name) VALUES ($1)", "should-fail")
+			return writeErr
+		})
+		if err == nil {
+			t.Fatal("expected write inside WithinReadTx to fail")
+		}
+
+		// Nesting WithinReadTx inside WithinReadTx reuses the outer transaction cleanly.
+		err = txMgr.WithinReadTx(ctx, func(outerCtx context.Context) error {
+			outerTx, ok := database.TxFromContext(outerCtx)
+			if !ok {
+				t.Fatal("expected active tx in outer readCtx")
+			}
+			return txMgr.WithinReadTx(outerCtx, func(innerCtx context.Context) error {
+				innerTx, ok := database.TxFromContext(innerCtx)
+				if !ok || innerTx != outerTx {
+					t.Fatal("nested WithinReadTx must reuse outer read-only pgx.Tx")
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatalf("nested WithinReadTx() error = %v", err)
+		}
+
+		// Nesting WithinTx inside WithinReadTx must fail closed without invoking fn or silently dropping AfterCommit hooks.
+		innerCalled := false
+		hookCalled := false
+		err = txMgr.WithinReadTx(ctx, func(readCtx context.Context) error {
+			return txMgr.WithinTx(readCtx, func(txCtx context.Context) error {
+				innerCalled = true
+				database.AfterCommit(txCtx, func() { hookCalled = true })
+				return nil
+			})
+		})
+		if err == nil {
+			t.Fatal("expected WithinTx inside WithinReadTx to fail closed")
+		}
+		if innerCalled || hookCalled {
+			t.Fatalf("nested WithinTx must fail before running fn/hooks: innerCalled=%v hookCalled=%v", innerCalled, hookCalled)
+		}
+
+		// Calling AfterCommit directly inside WithinReadTx must panic instead of silently dropping the hook.
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = txMgr.WithinReadTx(ctx, func(readCtx context.Context) error {
+				database.AfterCommit(readCtx, func() {})
+				return nil
+			})
+		}()
+		if recovered == nil {
+			t.Fatal("expected AfterCommit inside WithinReadTx to panic")
+		}
+
+		// Nesting WithinReadTx inside a read-write WithinTx reuses the outer transaction and preserves AfterCommit hooks.
+		reusedHook := false
+		err = txMgr.WithinTx(ctx, func(outerCtx context.Context) error {
+			outerTx, ok := database.TxFromContext(outerCtx)
+			if !ok {
+				t.Fatal("expected active tx in outer rw ctx")
+			}
+			return txMgr.WithinReadTx(outerCtx, func(innerCtx context.Context) error {
+				innerTx, ok := database.TxFromContext(innerCtx)
+				if !ok || innerTx != outerTx {
+					t.Fatal("WithinReadTx inside WithinTx must reuse outer read-write pgx.Tx")
+				}
+				database.AfterCommit(innerCtx, func() { reusedHook = true })
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatalf("WithinReadTx nested in WithinTx error = %v", err)
+		}
+		if !reusedHook {
+			t.Fatal("expected AfterCommit hook registered inside WithinTx->WithinReadTx to run on commit")
 		}
 	})
 }

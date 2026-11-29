@@ -22,6 +22,14 @@ const (
 	CodeUnavailable      = "SERVICE_UNAVAILABLE"
 )
 
+// Common field-level validation message keys translated by HTTP ErrorHandler middleware.
+const (
+	FieldRequired = "VALIDATION_REQUIRED"
+	FieldUUID     = "VALIDATION_UUID"
+	FieldOneOf    = "VALIDATION_ONE_OF"
+	FieldDefault  = "VALIDATION_DEFAULT"
+)
+
 // FieldError describes a single validation failure mapped to a JSON field path.
 type FieldError struct {
 	Field   string `json:"field"`

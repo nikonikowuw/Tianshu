@@ -84,14 +84,15 @@ func (h *Handler) createRole(c *gin.Context) {
 		return
 	}
 
-	actorID, meta := extractActorAndMeta(c)
+	actorID, actorUsername, meta := extractActorAndMeta(c)
 	role, err := h.service.CreateRole(c.Request.Context(), CreateRoleInput{
-		Code:        req.Code,
-		Name:        req.Name,
-		Description: req.Description,
-		Permissions: req.Permissions,
-		ActorID:     actorID,
-		Meta:        meta,
+		Code:          req.Code,
+		Name:          req.Name,
+		Description:   req.Description,
+		Permissions:   req.Permissions,
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
+		Meta:          meta,
 	})
 	if err != nil {
 		_ = c.Error(err)
@@ -115,14 +116,15 @@ func (h *Handler) updateRole(c *gin.Context) {
 		return
 	}
 
-	actorID, meta := extractActorAndMeta(c)
+	actorID, actorUsername, meta := extractActorAndMeta(c)
 	role, err := h.service.UpdateRole(c.Request.Context(), UpdateRoleInput{
-		RoleID:      roleID,
-		Name:        req.Name,
-		Description: req.Description,
-		Permissions: req.Permissions,
-		ActorID:     actorID,
-		Meta:        meta,
+		RoleID:        roleID,
+		Name:          req.Name,
+		Description:   req.Description,
+		Permissions:   req.Permissions,
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
+		Meta:          meta,
 	})
 	if err != nil {
 		_ = c.Error(err)
@@ -140,11 +142,12 @@ func (h *Handler) deleteRole(c *gin.Context) {
 		return
 	}
 
-	actorID, meta := extractActorAndMeta(c)
+	actorID, actorUsername, meta := extractActorAndMeta(c)
 	if err := h.service.DeleteRole(c.Request.Context(), DeleteRoleInput{
-		RoleID:  roleID,
-		ActorID: actorID,
-		Meta:    meta,
+		RoleID:        roleID,
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
+		Meta:          meta,
 	}); err != nil {
 		_ = c.Error(err)
 		return
@@ -198,7 +201,7 @@ func (h *Handler) createMenu(c *gin.Context) {
 		sortOrder = *req.SortOrder
 	}
 
-	actorID, meta := extractActorAndMeta(c)
+	actorID, actorUsername, meta := extractActorAndMeta(c)
 	menu, err := h.service.CreateMenu(c.Request.Context(), CreateMenuInput{
 		ParentID:       parentID,
 		Type:           req.Type,
@@ -211,6 +214,7 @@ func (h *Handler) createMenu(c *gin.Context) {
 		Visible:        visible,
 		Status:         req.Status,
 		ActorID:        actorID,
+		ActorUsername:  actorUsername,
 		Meta:           meta,
 	})
 	if err != nil {
@@ -250,7 +254,7 @@ func (h *Handler) updateMenu(c *gin.Context) {
 		}
 	}
 
-	actorID, meta := extractActorAndMeta(c)
+	actorID, actorUsername, meta := extractActorAndMeta(c)
 	menu, err := h.service.UpdateMenu(c.Request.Context(), UpdateMenuInput{
 		MenuID:         menuID,
 		ParentID:       parentID,
@@ -265,6 +269,7 @@ func (h *Handler) updateMenu(c *gin.Context) {
 		Visible:        req.Visible,
 		Status:         req.Status,
 		ActorID:        actorID,
+		ActorUsername:  actorUsername,
 		Meta:           meta,
 	})
 	if err != nil {
@@ -286,11 +291,12 @@ func (h *Handler) reorderMenus(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	actorID, meta := extractActorAndMeta(c)
+	actorID, actorUsername, meta := extractActorAndMeta(c)
 	tree, err := h.service.ReorderMenus(c.Request.Context(), ReorderMenusInput{
-		Items:   items,
-		ActorID: actorID,
-		Meta:    meta,
+		Items:         items,
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
+		Meta:          meta,
 	})
 	if err != nil {
 		_ = c.Error(err)
@@ -306,8 +312,13 @@ func (h *Handler) deleteMenu(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	actorID, meta := extractActorAndMeta(c)
-	if err := h.service.DeleteMenu(c.Request.Context(), menuID, actorID, meta); err != nil {
+	actorID, actorUsername, meta := extractActorAndMeta(c)
+	if err := h.service.DeleteMenu(c.Request.Context(), DeleteMenuInput{
+		MenuID:        menuID,
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
+		Meta:          meta,
+	}); err != nil {
 		_ = c.Error(err)
 		return
 	}

@@ -116,11 +116,6 @@ type store interface {
 	DeleteMenu(ctx context.Context, id uuid.UUID) error
 }
 
-// TxRunner executes fn inside a database transaction propagated via ctx.
-type TxRunner interface {
-	WithinTx(ctx context.Context, fn func(ctx context.Context) error) error
-}
-
 type pgStore struct {
 	pool *pgxpool.Pool
 }

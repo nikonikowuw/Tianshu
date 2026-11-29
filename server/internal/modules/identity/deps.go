@@ -3,9 +3,11 @@ package identity
 import (
 	"context"
 	"errors"
-	"time"
+	"log/slog"
 
 	"github.com/google/uuid"
+
+	"tianshu/internal/shared/auditlog"
 )
 
 // ErrInvalidAvatarFile indicates the requested avatar file does not exist, is not ready,
@@ -36,24 +38,11 @@ type RoleManager interface {
 	ReplaceUserRoles(ctx context.Context, userID uuid.UUID, roleIDs []uuid.UUID) error
 }
 
-// UserSession is the safe session projection consumed by identity without importing auth.
-type UserSession struct {
-	ID         uuid.UUID
-	IPAddress  string
-	UserAgent  string
-	IsCurrent  bool
-	LastUsedAt time.Time
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-}
-
-// SessionManager lists, validates, and revokes active user sessions owned by the auth module.
+// SessionManager validates and revokes user sessions owned by the auth module.
 type SessionManager interface {
 	RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error
-	ListActiveUserSessions(ctx context.Context, userID uuid.UUID) ([]UserSession, error)
 	IsSessionActive(ctx context.Context, userID, sessionID uuid.UUID) (bool, error)
 	LockActiveSessionForShare(ctx context.Context, userID, sessionID uuid.UUID) (bool, error)
-	RevokeUserSession(ctx context.Context, userID, sessionID uuid.UUID) (bool, error)
 	RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error)
 }
 
@@ -68,20 +57,13 @@ type TxRunner interface {
 	WithinTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
-// AuditEntry is the minimal audit payload produced by the identity module.
-type AuditEntry struct {
-	ActorID       *uuid.UUID
-	ActorUsername string
-	Action        string
-	Resource      string
-	ResourceID    string
-	Status        string
-	IPAddress     string
-	UserAgent     string
-	Metadata      map[string]any
-}
-
-// AuditRecorder appends audit events without coupling identity to the audit module.
-type AuditRecorder interface {
-	Record(ctx context.Context, entry AuditEntry) error
+// ServiceDeps holds cross-cutting dependencies for identity.Service.
+// Tx defaults to database.NewTxManager(pool) when pool is non-nil.
+type ServiceDeps struct {
+	Tx       TxRunner
+	Roles    RoleManager
+	Sessions SessionManager
+	Files    AvatarFileManager
+	Audit    auditlog.Recorder
+	Log      *slog.Logger
 }
