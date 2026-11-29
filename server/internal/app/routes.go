@@ -34,7 +34,11 @@ func (a *App) registerRoutes() {
 
 	apiV1 := a.engine.Group(apiV1Prefix)
 	if a.cfg.Server.MaxRequestBodyBytes > 0 {
-		apiV1.Use(maxRequestBodyMiddleware(a.cfg.Server.MaxRequestBodyBytes))
+		apiV1.Use(maxRequestBodyMiddleware(
+			a.cfg.Server.MaxRequestBodyBytes,
+			apiV1Prefix+"/files",
+			apiV1Prefix+"/files/avatar",
+		))
 	}
 
 	publicV1 := apiV1.Group("")
@@ -102,11 +106,12 @@ func (a *App) registerRoutes() {
 				access.RequirePermission(a.access, access.PermAuditRead),
 			)
 		}
-		if a.filesHandler != nil && a.access != nil {
+		if a.filesHandler != nil && a.access != nil && a.auth != nil {
 			a.filesHandler.RegisterRoutes(authedV1, files.RoutePermissions{
-				RequireRead:   access.RequirePermission(a.access, access.PermFilesRead),
-				RequireUpload: access.RequirePermission(a.access, access.PermFilesUpload),
-				RequireDelete: access.RequirePermission(a.access, access.PermFilesDelete),
+				RequireRead:         access.RequirePermission(a.access, access.PermFilesRead),
+				RequireUpload:       access.RequirePermission(a.access, access.PermFilesUpload),
+				RequireDelete:       access.RequirePermission(a.access, access.PermFilesDelete),
+				RequireActiveCaller: auth.RequireActiveCaller(a.auth),
 			})
 		}
 		if a.dashboardHandler != nil && a.access != nil {
@@ -128,13 +133,17 @@ func (a *App) registerRoutes() {
 	})
 }
 
-func maxRequestBodyMiddleware(limitBytes int64) gin.HandlerFunc {
+func maxRequestBodyMiddleware(limitBytes int64, skipPaths ...string) gin.HandlerFunc {
+	skipped := make(map[string]struct{}, len(skipPaths))
+	for _, p := range skipPaths {
+		skipped[p] = struct{}{}
+	}
 	return func(c *gin.Context) {
 		// Multipart upload endpoints enforce dedicated MaxFileSizeBytes / MaxAvatarSizeBytes caps.
-		fullPath := c.FullPath()
-		if c.Request.Body != nil && c.Request.Body != http.NoBody &&
-			fullPath != "/api/v1/files" && fullPath != "/api/v1/files/avatar" {
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limitBytes)
+		if c.Request.Body != nil && c.Request.Body != http.NoBody {
+			if _, ok := skipped[c.FullPath()]; !ok {
+				c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limitBytes)
+			}
 		}
 		c.Next()
 	}

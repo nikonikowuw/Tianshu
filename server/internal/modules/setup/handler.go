@@ -6,14 +6,29 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const defaultInitRateLimitPerMinute = 5
+
+// HandlerOptions configures optional setup HTTP transport behavior.
+type HandlerOptions struct {
+	InitRateLimit int
+}
+
 // Handler exposes HTTP endpoints for system initialization.
 type Handler struct {
-	service *Service
+	service       *Service
+	initRateLimit int
 }
 
 // NewHandler creates a setup Handler backed by service.
-func NewHandler(service *Service) *Handler {
-	return &Handler{service: service}
+func NewHandler(service *Service, opts ...HandlerOptions) *Handler {
+	limit := defaultInitRateLimitPerMinute
+	if len(opts) > 0 && opts[0].InitRateLimit > 0 {
+		limit = opts[0].InitRateLimit
+	}
+	return &Handler{
+		service:       service,
+		initRateLimit: limit,
+	}
 }
 
 func (h *Handler) status(c *gin.Context) {

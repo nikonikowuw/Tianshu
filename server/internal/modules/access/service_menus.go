@@ -13,6 +13,7 @@ import (
 	"tianshu/internal/platform/database"
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/query"
 )
 
 const (
@@ -99,18 +100,18 @@ func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, 
 	if !isValidMenuType(input.Type) {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "type", Message: ErrCodeInvalidMenuType})
 	}
-	if n := utf8.RuneCountInString(title); !isValidText(title) || n < 1 || n > maxMenuTitleRunes {
+	if n := utf8.RuneCountInString(title); !query.IsValidText(title) || n < 1 || n > maxMenuTitleRunes {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "title", Message: ErrCodeInvalidMenuTitle})
 	}
 	switch {
-	case !isValidText(path):
+	case !query.IsValidText(path):
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "path", Message: ErrCodeInvalidMenuPath})
 	case input.Type == MenuTypeMenu && (path == "" || !strings.HasPrefix(path, "/") || len(path) > maxMenuPathLen):
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "path", Message: ErrCodeInvalidMenuPath})
 	case path != "" && (!strings.HasPrefix(path, "/") || len(path) > maxMenuPathLen):
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "path", Message: ErrCodeInvalidMenuPath})
 	}
-	if !isValidText(icon) || utf8.RuneCountInString(icon) > maxMenuIconLen {
+	if !query.IsValidText(icon) || utf8.RuneCountInString(icon) > maxMenuIconLen {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "icon", Message: ErrCodeInvalidMenuIcon})
 	}
 	if status != MenuStatusActive && status != MenuStatusDisabled {
@@ -176,7 +177,7 @@ func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, 
 			return apperr.Internal(fmt.Errorf("create menu %s: %w", code, cErr))
 		}
 		created = saved
-		return s.recordAudit(txCtx, input.ActorID, input.Meta, auditResourceMenu, auditActionMenuCreate, saved.ID.String(), map[string]any{
+		return s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceMenu, auditActionMenuCreate, saved.ID.String(), map[string]any{
 			"code": saved.Code,
 			"type": saved.Type,
 		})
@@ -195,19 +196,19 @@ func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, 
 	}
 	if input.Title != nil {
 		trimmed := strings.TrimSpace(*input.Title)
-		if !isValidText(trimmed) || utf8.RuneCountInString(trimmed) > maxMenuTitleRunes {
+		if !query.IsValidText(trimmed) || utf8.RuneCountInString(trimmed) > maxMenuTitleRunes {
 			fieldErrs = append(fieldErrs, apperr.FieldError{Field: "title", Message: ErrCodeInvalidMenuTitle})
 		}
 	}
 	if input.Path != nil {
 		p := strings.TrimSpace(*input.Path)
-		if !isValidText(p) || (p != "" && (!strings.HasPrefix(p, "/") || len(p) > maxMenuPathLen)) {
+		if !query.IsValidText(p) || (p != "" && (!strings.HasPrefix(p, "/") || len(p) > maxMenuPathLen)) {
 			fieldErrs = append(fieldErrs, apperr.FieldError{Field: "path", Message: ErrCodeInvalidMenuPath})
 		}
 	}
 	if input.Icon != nil {
 		ic := strings.TrimSpace(*input.Icon)
-		if !isValidText(ic) || utf8.RuneCountInString(ic) > maxMenuIconLen {
+		if !query.IsValidText(ic) || utf8.RuneCountInString(ic) > maxMenuIconLen {
 			fieldErrs = append(fieldErrs, apperr.FieldError{Field: "icon", Message: ErrCodeInvalidMenuIcon})
 		}
 	}
@@ -373,7 +374,7 @@ func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, 
 			return apperr.Internal(fmt.Errorf("update menu %s: %w", existing.ID, uErr))
 		}
 		updated = saved
-		return s.recordAudit(txCtx, input.ActorID, input.Meta, auditResourceMenu, auditActionMenuUpdate, saved.ID.String(), map[string]any{
+		return s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceMenu, auditActionMenuUpdate, saved.ID.String(), map[string]any{
 			"code": saved.Code,
 		})
 	})
@@ -442,7 +443,7 @@ func (s *Service) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]
 			}
 		}
 
-		if err := s.recordAudit(txCtx, input.ActorID, input.Meta, auditResourceMenu, auditActionMenuReorder, "", map[string]any{
+		if err := s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceMenu, auditActionMenuReorder, "", map[string]any{
 			"count": len(input.Items),
 		}); err != nil {
 			return err
@@ -462,17 +463,17 @@ func (s *Service) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]
 }
 
 // DeleteMenu deletes a custom leaf menu node after checking system immutability and child count.
-func (s *Service) DeleteMenu(ctx context.Context, menuID uuid.UUID, actorID *uuid.UUID, meta RequestMeta) error {
+func (s *Service) DeleteMenu(ctx context.Context, input DeleteMenuInput) error {
 	return s.withinTx(ctx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, menuTreeAdvisoryLockKey); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
-		existing, lockErr := s.store.GetMenuByIDForUpdate(txCtx, menuID)
+		existing, lockErr := s.store.GetMenuByIDForUpdate(txCtx, input.MenuID)
 		if errors.Is(lockErr, errMenuNotFound) {
 			return menuNotFoundError()
 		}
 		if lockErr != nil {
-			return apperr.Internal(fmt.Errorf("lock menu %s for delete: %w", menuID, lockErr))
+			return apperr.Internal(fmt.Errorf("lock menu %s for delete: %w", input.MenuID, lockErr))
 		}
 		if existing.IsSystem {
 			return menuSystemImmutableError()
@@ -490,7 +491,7 @@ func (s *Service) DeleteMenu(ctx context.Context, menuID uuid.UUID, actorID *uui
 			}
 			return apperr.Internal(fmt.Errorf("delete menu %s: %w", existing.ID, err))
 		}
-		return s.recordAudit(txCtx, actorID, meta, auditResourceMenu, auditActionMenuDelete, existing.ID.String(), map[string]any{
+		return s.recordAudit(txCtx, input.ActorID, input.ActorUsername, input.Meta, auditResourceMenu, auditActionMenuDelete, existing.ID.String(), map[string]any{
 			"code": existing.Code,
 		})
 	})

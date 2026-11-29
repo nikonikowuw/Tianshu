@@ -50,14 +50,16 @@ type AppConfig struct {
 
 // ServerConfig defines HTTP server timeouts, limits, and proxy trust boundaries.
 type ServerConfig struct {
-	Addr                string        `koanf:"addr"`
-	ReadTimeout         time.Duration `koanf:"read_timeout"`
-	WriteTimeout        time.Duration `koanf:"write_timeout"`
-	IdleTimeout         time.Duration `koanf:"idle_timeout"`
-	ShutdownTimeout     time.Duration `koanf:"shutdown_timeout"`
-	TrustedProxies      []string      `koanf:"trusted_proxies"`
-	APIRateLimit        int           `koanf:"api_rate_limit"`
-	MaxRequestBodyBytes int64         `koanf:"max_request_body_bytes"`
+	Addr                    string        `koanf:"addr"`
+	ReadTimeout             time.Duration `koanf:"read_timeout"`
+	WriteTimeout            time.Duration `koanf:"write_timeout"`
+	IdleTimeout             time.Duration `koanf:"idle_timeout"`
+	ShutdownTimeout         time.Duration `koanf:"shutdown_timeout"`
+	TrustedProxies          []string      `koanf:"trusted_proxies"`
+	APIRateLimit            int           `koanf:"api_rate_limit"`
+	SetupRateLimit          int           `koanf:"setup_rate_limit"`
+	PasswordChangeRateLimit int           `koanf:"password_change_rate_limit"`
+	MaxRequestBodyBytes     int64         `koanf:"max_request_body_bytes"`
 }
 
 // CORSConfig configures optional explicit cross-origin access.
@@ -89,6 +91,7 @@ type StorageConfig struct {
 	LocalRoot          string          `koanf:"local_root"`
 	MaxFileSizeBytes   int64           `koanf:"max_file_size_bytes"`
 	MaxAvatarSizeBytes int64           `koanf:"max_avatar_size_bytes"`
+	UploadRateLimit    int             `koanf:"upload_rate_limit"`
 	AllowedMIMETypes   []string        `koanf:"allowed_mime_types"`
 	SignedURLTTL       time.Duration   `koanf:"signed_url_ttl"`
 	SignedURLSecret    string          `koanf:"signed_url_secret"`
@@ -113,13 +116,15 @@ func (s S3StorageConfig) Configured() bool {
 		strings.TrimSpace(s.SecretKey) != ""
 }
 
-// AuthConfig defines JWT, refresh token, login rate limit, and expired session retention parameters.
+// AuthConfig defines JWT, refresh token, endpoint rate limits, and expired session retention parameters.
 type AuthConfig struct {
 	JWTSecret            string        `koanf:"jwt_secret"`
 	AccessTokenTTL       time.Duration `koanf:"access_token_ttl"`
 	RefreshTokenTTL      time.Duration `koanf:"refresh_token_ttl"`
 	CookieSecure         bool          `koanf:"cookie_secure"`
 	LoginRateLimit       int           `koanf:"login_rate_limit"`
+	RefreshRateLimit     int           `koanf:"refresh_rate_limit"`
+	LogoutRateLimit      int           `koanf:"logout_rate_limit"`
 	SessionRetentionDays int           `koanf:"session_retention_days"`
 }
 
@@ -158,13 +163,15 @@ func Default() Config {
 			Name: "tianshu",
 		},
 		Server: ServerConfig{
-			Addr:                ":8080",
-			ReadTimeout:         15 * time.Second,
-			WriteTimeout:        30 * time.Second,
-			IdleTimeout:         60 * time.Second,
-			ShutdownTimeout:     10 * time.Second,
-			APIRateLimit:        300,
-			MaxRequestBodyBytes: 1 << 20,
+			Addr:                    ":8080",
+			ReadTimeout:             15 * time.Second,
+			WriteTimeout:            30 * time.Second,
+			IdleTimeout:             60 * time.Second,
+			ShutdownTimeout:         10 * time.Second,
+			APIRateLimit:            300,
+			SetupRateLimit:          5,
+			PasswordChangeRateLimit: 5,
+			MaxRequestBodyBytes:     1 << 20,
 		},
 		Database: DatabaseConfig{
 			DSN:             defaultDevDatabaseDSN,
@@ -181,6 +188,7 @@ func Default() Config {
 			LocalRoot:          "./data/uploads",
 			MaxFileSizeBytes:   10 << 20,
 			MaxAvatarSizeBytes: 2 << 20,
+			UploadRateLimit:    20,
 			SignedURLTTL:       5 * time.Minute,
 			S3: S3StorageConfig{
 				Region:       "us-east-1",
@@ -193,6 +201,8 @@ func Default() Config {
 			RefreshTokenTTL:      7 * 24 * time.Hour,
 			CookieSecure:         false,
 			LoginRateLimit:       5,
+			RefreshRateLimit:     30,
+			LogoutRateLimit:      30,
 			SessionRetentionDays: 7,
 		},
 		Audit: AuditConfig{
@@ -293,6 +303,12 @@ func (c Config) Validate() error {
 	if c.Server.APIRateLimit < 0 {
 		return errors.New("server.api_rate_limit must be >= 0")
 	}
+	if c.Server.SetupRateLimit < 1 {
+		return errors.New("server.setup_rate_limit must be >= 1")
+	}
+	if c.Server.PasswordChangeRateLimit < 1 {
+		return errors.New("server.password_change_rate_limit must be >= 1")
+	}
 	if c.Server.MaxRequestBodyBytes < 0 {
 		return errors.New("server.max_request_body_bytes must be >= 0")
 	}
@@ -333,6 +349,12 @@ func (c Config) Validate() error {
 	if c.Auth.LoginRateLimit < 1 {
 		return errors.New("auth.login_rate_limit must be >= 1")
 	}
+	if c.Auth.RefreshRateLimit < 1 {
+		return errors.New("auth.refresh_rate_limit must be >= 1")
+	}
+	if c.Auth.LogoutRateLimit < 1 {
+		return errors.New("auth.logout_rate_limit must be >= 1")
+	}
 	if c.Auth.SessionRetentionDays < 0 {
 		return errors.New("auth.session_retention_days must be >= 0")
 	}
@@ -361,6 +383,9 @@ func (c Config) validateStorage() error {
 	}
 	if c.Storage.MaxAvatarSizeBytes <= 0 {
 		return errors.New("storage.max_avatar_size_bytes must be > 0")
+	}
+	if c.Storage.UploadRateLimit < 1 {
+		return errors.New("storage.upload_rate_limit must be >= 1")
 	}
 	if c.Storage.SignedURLTTL <= 0 {
 		return errors.New("storage.signed_url_ttl must be > 0")

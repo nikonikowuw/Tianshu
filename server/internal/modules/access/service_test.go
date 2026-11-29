@@ -16,6 +16,8 @@ import (
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
+	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/pagination"
 )
 
@@ -34,20 +36,12 @@ type fakeStore struct {
 }
 
 type fakeAuditRecorder struct {
-	entries []AuditEntry
+	entries []auditlog.Entry
 }
 
-func (r *fakeAuditRecorder) Record(_ context.Context, entry AuditEntry) error {
+func (r *fakeAuditRecorder) Record(_ context.Context, entry auditlog.Entry) error {
 	r.entries = append(r.entries, entry)
 	return nil
-}
-
-type fakeActorResolver struct {
-	names map[uuid.UUID]string
-}
-
-func (r *fakeActorResolver) GetUsername(_ context.Context, userID uuid.UUID) (string, error) {
-	return r.names[userID], nil
 }
 
 type fakeTxRunner struct{}
@@ -683,12 +677,11 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 	actorID := uuid.Must(uuid.NewV7())
 	auditRec := &fakeAuditRecorder{}
 	svc := newServiceWithStore(s, ServiceDeps{
-		Tx:     fakeTxRunner{},
-		Cache:  mem,
-		I18n:   bundle,
-		Audit:  auditRec,
-		Actors: &fakeActorResolver{names: map[uuid.UUID]string{actorID: "root_admin"}},
-		Log:    logger.New("test", "error", io.Discard),
+		Tx:    fakeTxRunner{},
+		Cache: mem,
+		I18n:  bundle,
+		Audit: auditRec,
+		Log:   logger.New("test", "error", io.Discard),
 	})
 	if err := svc.SyncCatalog(t.Context()); err != nil {
 		t.Fatalf("SyncCatalog() error = %v", err)
@@ -696,11 +689,12 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 
 	// Create role deduplicates permissions and records audit.
 	created, err := svc.CreateRole(t.Context(), CreateRoleInput{
-		Code:        "Ops_Viewer",
-		Name:        "Operations Viewer",
-		Description: "Read-only operations access",
-		Permissions: []string{PermUsersRead, PermUsersRead, PermDashboardRead},
-		ActorID:     &actorID,
+		Code:          "Ops_Viewer",
+		Name:          "Operations Viewer",
+		Description:   "Read-only operations access",
+		Permissions:   []string{PermUsersRead, PermUsersRead, PermDashboardRead},
+		ActorID:       &actorID,
+		ActorUsername: "root_admin",
 	})
 	if err != nil {
 		t.Fatalf("CreateRole() error = %v", err)
@@ -1031,6 +1025,34 @@ func TestRoleValidationRejectsNulAndInvalidUTF8AndNonNilEmptySlices(t *testing.T
 	idsByCode, err := svc.ListUserIDsByRoleCode(t.Context(), created.Code)
 	if err != nil || idsByCode == nil || len(idsByCode) != 0 {
 		t.Fatalf("ListUserIDsByRoleCode empty = (%#v, %v), want non-nil empty slice", idsByCode, err)
+	}
+
+	// Nil TxRunner must fail closed with 500 INTERNAL_ERROR on write paths.
+	nilTxSvc := newServiceWithStore(s, ServiceDeps{})
+	_, err = nilTxSvc.CreateRole(t.Context(), CreateRoleInput{Code: "nil_tx_role", Name: "Nil Tx Role"})
+	assertAppErrCode(t, err, apperr.CodeInternal)
+
+	// Empty ActorUsername falls back to authctx.IdentityFromContext for audit attribution.
+	actorID := uuid.Must(uuid.NewV7())
+	auditRec := &fakeAuditRecorder{}
+	auditSvc := newServiceWithStore(s, ServiceDeps{
+		Tx:    fakeTxRunner{},
+		Audit: auditRec,
+		Log:   logger.New("test", "error", io.Discard),
+	})
+	ctxWithIdentity := authctx.WithIdentity(t.Context(), authctx.Identity{
+		UserID:   actorID,
+		Username: "ctx_admin",
+	})
+	if _, err := auditSvc.CreateRole(ctxWithIdentity, CreateRoleInput{
+		Code:    "ctx_fallback_role",
+		Name:    "Ctx Fallback Role",
+		ActorID: &actorID,
+	}); err != nil {
+		t.Fatalf("CreateRole(ctx fallback) error = %v", err)
+	}
+	if len(auditRec.entries) != 1 || auditRec.entries[0].ActorUsername != "ctx_admin" {
+		t.Fatalf("audit entries = %+v, want ActorUsername=ctx_admin from authctx fallback", auditRec.entries)
 	}
 }
 

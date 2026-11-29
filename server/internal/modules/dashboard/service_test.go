@@ -34,12 +34,12 @@ type fakeStore struct {
 	recentErr   error
 }
 
-func (f *fakeStore) WithinReadTx(ctx context.Context, fn func(context.Context, store) error) error {
+func (f *fakeStore) WithinReadTx(ctx context.Context, fn func(context.Context) error) error {
 	f.readTxCalls++
 	if f.readTxErr != nil {
 		return f.readTxErr
 	}
-	return fn(ctx, f)
+	return fn(ctx)
 }
 
 func (f *fakeStore) GetUserStats(_ context.Context, since time.Time) (UserStats, error) {
@@ -115,7 +115,7 @@ func TestSummaryDefaultsGapFillsTrendAndAggregates(t *testing.T) {
 		},
 	}
 
-	svc := newServiceWithStore(st)
+	svc := newServiceWithStore(st, st)
 	svc.now = func() time.Time { return fixedNow }
 
 	summary, err := svc.Summary(t.Context(), SummaryInput{})
@@ -166,7 +166,7 @@ func TestSummaryRangeValidationAndEmptyRecent(t *testing.T) {
 	t.Run("accepts 14 and 30 days across month boundary", func(t *testing.T) {
 		for _, days := range []int{14, 30} {
 			st := &fakeStore{}
-			svc := newServiceWithStore(st)
+			svc := newServiceWithStore(st, st)
 			svc.now = func() time.Time { return fixedNow }
 
 			d := days
@@ -184,7 +184,8 @@ func TestSummaryRangeValidationAndEmptyRecent(t *testing.T) {
 	})
 
 	t.Run("rejects unsupported days including zero with 422", func(t *testing.T) {
-		svc := newServiceWithStore(&fakeStore{})
+		st := &fakeStore{}
+		svc := newServiceWithStore(st, st)
 		for _, days := range []int{-7, 0, 1, 10, 15, 90} {
 			d := days
 			_, err := svc.Summary(t.Context(), SummaryInput{Days: &d})
@@ -213,7 +214,7 @@ func TestSummaryPropagatesStoreErrorsAsInternal(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := newServiceWithStore(tc.store)
+			svc := newServiceWithStore(tc.store, tc.store)
 			days := 7
 			_, err := svc.Summary(t.Context(), SummaryInput{Days: &days})
 			appErr, ok := apperr.As(err)
@@ -222,6 +223,16 @@ func TestSummaryPropagatesStoreErrorsAsInternal(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nil tx runner fails closed", func(t *testing.T) {
+		svc := newServiceWithStore(&fakeStore{}, nil)
+		days := 7
+		_, err := svc.Summary(t.Context(), SummaryInput{Days: &days})
+		appErr, ok := apperr.As(err)
+		if !ok || appErr.Code != apperr.CodeInternal {
+			t.Fatalf("Summary(nil tx) err = %v, want INTERNAL_ERROR", err)
+		}
+	})
 }
 
 func TestDashboardLocalesComplete(t *testing.T) {

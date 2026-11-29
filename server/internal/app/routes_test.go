@@ -16,16 +16,10 @@ import (
 	"github.com/google/uuid"
 
 	"tianshu/internal/modules/access"
-	"tianshu/internal/modules/audit"
 	"tianshu/internal/modules/auth"
-	"tianshu/internal/modules/dashboard"
-	"tianshu/internal/modules/files"
-	"tianshu/internal/modules/identity"
-	"tianshu/internal/modules/setup"
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
 	"tianshu/internal/platform/httpserver"
-	"tianshu/internal/platform/i18n"
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/platform/storage"
@@ -44,33 +38,9 @@ func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cac
 	}
 
 	log := logger.New("test", "error", io.Discard)
-	bundle, err := i18n.NewBundle()
+	bundle, err := initI18nBundle()
 	if err != nil {
-		t.Fatalf("i18n.NewBundle() error = %v", err)
-	}
-	if err := bundle.RegisterFS("access", access.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register access locales: %v", err)
-	}
-	if err := bundle.RegisterFS("identity", identity.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register identity locales: %v", err)
-	}
-	if err := bundle.RegisterFS("setup", setup.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register setup locales: %v", err)
-	}
-	if err := bundle.RegisterFS("auth", auth.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register auth locales: %v", err)
-	}
-	if err := bundle.RegisterFS("audit", audit.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register audit locales: %v", err)
-	}
-	if err := bundle.RegisterFS("files", files.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register files locales: %v", err)
-	}
-	if err := bundle.RegisterFS("dashboard", dashboard.LocalesFS, "locales"); err != nil {
-		t.Fatalf("register dashboard locales: %v", err)
-	}
-	if err := bundle.Validate(); err != nil {
-		t.Fatalf("bundle.Validate() error = %v", err)
+		t.Fatalf("initI18nBundle() error = %v", err)
 	}
 
 	hasher, err := security.NewPasswordHasher(security.DefaultArgon2Params())
@@ -87,27 +57,6 @@ func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cac
 		t.Fatalf("initStorage() error = %v", err)
 	}
 
-	auditSvc := audit.NewService(nil)
-	identitySvc := identity.NewService(nil, hasher, identity.ServiceDeps{Log: log})
-	accessSvc := access.NewService(nil, access.ServiceDeps{Cache: memCache, I18n: bundle, Log: log})
-	setupSvc := setup.NewService(&setupIdentityAdapter{svc: identitySvc}, accessSvc, nil, &setupAuditAdapter{svc: auditSvc}, log)
-	filesSvc := files.NewService(nil, storeReg, files.ServiceConfig{
-		MaxFileSizeBytes:    cfg.Storage.MaxFileSizeBytes,
-		MaxAvatarSizeBytes:  cfg.Storage.MaxAvatarSizeBytes,
-		SignedURLSecret:     cfg.Auth.JWTSecret,
-		SignedURLTTL:        cfg.Storage.SignedURLTTL,
-		SignedURLPathPrefix: apiV1Prefix + "/files/signed/",
-	}, files.ServiceDeps{Log: log})
-	authSvc := auth.NewService(cfg.Auth, nil, auth.ServiceDeps{
-		Identity: &authIdentityAdapter{svc: identitySvc},
-		Access:   &authAccessAdapter{svc: accessSvc},
-		Hasher:   hasher,
-		JWT:      jwtMgr,
-		Cache:    memCache,
-		Log:      log,
-	})
-	dashboardSvc := dashboard.NewService(nil)
-
 	engine, err := httpserver.NewEngine(httpserver.Options{
 		Env:                cfg.App.Env,
 		TrustedProxies:     cfg.Server.TrustedProxies,
@@ -121,26 +70,17 @@ func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cac
 	}
 
 	application := &App{
-		cfg:              cfg,
-		log:              log,
-		i18n:             bundle,
-		hasher:           hasher,
-		jwt:              jwtMgr,
-		cache:            memCache,
-		storage:          storeReg,
-		access:           accessSvc,
-		accessHandler:    access.NewHandler(accessSvc, bundle),
-		identity:         identitySvc,
-		identityHandler:  identity.NewHandler(identitySvc, bundle),
-		audit:            auditSvc,
-		auditHandler:     audit.NewHandler(auditSvc),
-		files:            filesSvc,
-		filesHandler:     files.NewHandler(filesSvc),
-		auth:             authSvc,
-		authHandler:      auth.NewHandler(authSvc, nil, apiV1Prefix+"/auth"),
-		dashboardHandler: dashboard.NewHandler(dashboardSvc),
-		setupHandler:     setup.NewHandler(setupSvc),
-		engine:           engine,
+		cfg:     cfg,
+		log:     log,
+		i18n:    bundle,
+		hasher:  hasher,
+		jwt:     jwtMgr,
+		cache:   memCache,
+		storage: storeReg,
+		engine:  engine,
+	}
+	if err := application.initModules(t.Context(), moduleInitOptions{}); err != nil {
+		t.Fatalf("initModules() error = %v", err)
 	}
 	application.registerRoutes()
 	t.Cleanup(func() { _ = application.Close(t.Context()) })
@@ -188,9 +128,9 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 	// Seed an authenticated user with zero permissions in the RBAC cache.
 	userID := uuid.New()
 	sessionID := uuid.New()
-	token, _, err := application.jwt.Sign(userID, sessionID)
+	token, _, err := application.jwt.SignWithUsername(userID, sessionID, "noperm")
 	if err != nil {
-		t.Fatalf("jwt.Sign() error = %v", err)
+		t.Fatalf("jwt.SignWithUsername() error = %v", err)
 	}
 	emptyAccess, _ := json.Marshal(access.UserAccess{Roles: []string{}, Permissions: []string{}})
 	if err := memCache.Set(t.Context(), "access:user:"+userID.String(), emptyAccess, time.Minute); err != nil {
@@ -201,6 +141,7 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 	sawHealthz := false
 	sawReadyz := false
 	seenPublic := make(map[string]bool)
+	seenSelfService := make(map[string]bool)
 
 	for _, r := range routes {
 		key := r.Method + " " + r.Path
@@ -233,14 +174,16 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 		}
 
 		// 2. Non-self-service endpoints must fail with 403 PERMISSION_DENIED when user has zero permissions.
-		if _, isSelfService := selfServiceAllowlist[key]; !isSelfService {
-			authedReq := httptest.NewRequest(r.Method, target, nil)
-			authedReq.Header.Set("Authorization", "Bearer "+token)
-			authedRec := httptest.NewRecorder()
-			application.Engine().ServeHTTP(authedRec, authedReq)
-			if authedRec.Code != http.StatusForbidden {
-				t.Fatalf("unauthorized RBAC %s returned %d, want 403 (body=%s)", key, authedRec.Code, authedRec.Body.String())
-			}
+		if _, isSelfService := selfServiceAllowlist[key]; isSelfService {
+			seenSelfService[key] = true
+			continue
+		}
+		authedReq := httptest.NewRequest(r.Method, target, nil)
+		authedReq.Header.Set("Authorization", "Bearer "+token)
+		authedRec := httptest.NewRecorder()
+		application.Engine().ServeHTTP(authedRec, authedReq)
+		if authedRec.Code != http.StatusForbidden {
+			t.Fatalf("unauthorized RBAC %s returned %d, want 403 (body=%s)", key, authedRec.Code, authedRec.Body.String())
 		}
 	}
 
@@ -252,6 +195,45 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 			t.Fatalf("expected public route %s was not registered", expectedPublic)
 		}
 	}
+	for expectedSelfService := range selfServiceAllowlist {
+		if !seenSelfService[expectedSelfService] {
+			t.Fatalf("expected self-service route %s was not registered", expectedSelfService)
+		}
+	}
+
+	// Verify POST /api/v1/files/avatar is wired through auth.RequireActiveCaller (not bypassing active caller checks).
+	t.Run("POST /api/v1/files/avatar enforces wired RequireActiveCaller", func(t *testing.T) {
+		wired, _ := buildWiredTestApp(t, nil)
+		// Replace engine and auth with a nil-identity auth.Service so RequireActiveCaller cleanly fails closed
+		// with 500 INTERNAL_ERROR before reaching the multipart handler (which would return 400 on an empty body).
+		freshEngine, err := httpserver.NewEngine(httpserver.Options{
+			Env:    wired.cfg.App.Env,
+			Logger: wired.log,
+			I18n:   wired.i18n,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		wired.engine = freshEngine
+		wired.auth = auth.NewService(wired.cfg.Auth, nil, auth.ServiceDeps{JWT: wired.jwt})
+		wired.registerRoutes()
+
+		avatarTok, _, err := wired.jwt.SignWithUsername(uuid.New(), uuid.New(), "avatar-check")
+		if err != nil {
+			t.Fatalf("SignWithUsername: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/files/avatar", nil)
+		req.Header.Set("Authorization", "Bearer "+avatarTok)
+		rec := httptest.NewRecorder()
+		wired.Engine().ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /api/v1/files/avatar status = %d, want 500 from wired RequireActiveCaller (body=%s)", rec.Code, rec.Body.String())
+		}
+		var errBody map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody["code"] != apperr.CodeInternal {
+			t.Fatalf("POST /api/v1/files/avatar body = %s, want INTERNAL_ERROR", rec.Body.String())
+		}
+	})
 
 	// Verify /healthz and /readyz responses.
 	for _, path := range []string{"/healthz", "/readyz"} {
@@ -291,9 +273,9 @@ func TestGlobalAPIRateLimitAndBodyLimit(t *testing.T) {
 		}
 
 		// Authenticated route rate-limits independently per user ID.
-		token, _, err := application.jwt.Sign(uuid.New(), uuid.New())
+		token, _, err := application.jwt.SignWithUsername(uuid.New(), uuid.New(), "tester")
 		if err != nil {
-			t.Fatalf("jwt.Sign() error = %v", err)
+			t.Fatalf("jwt.SignWithUsername() error = %v", err)
 		}
 		for i := range 2 {
 			rec := httptest.NewRecorder()
@@ -341,9 +323,9 @@ func TestGlobalAPIRateLimitAndBodyLimit(t *testing.T) {
 		// File upload route must NOT be capped at 64 bytes by the outer JSON limit middleware.
 		uid := uuid.New()
 		sid := uuid.New()
-		token, _, err := application.jwt.Sign(uid, sid)
+		token, _, err := application.jwt.SignWithUsername(uid, sid, "uploader")
 		if err != nil {
-			t.Fatalf("jwt.Sign() error = %v", err)
+			t.Fatalf("jwt.SignWithUsername() error = %v", err)
 		}
 		permsJSON, _ := json.Marshal(access.UserAccess{Permissions: []string{access.PermFilesUpload}})
 		if err := memCache.Set(t.Context(), "access:user:"+uid.String(), permsJSON, time.Minute); err != nil {

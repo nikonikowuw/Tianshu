@@ -20,6 +20,7 @@ import (
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 )
 
 type fakeAuthStore struct {
@@ -324,11 +325,11 @@ func (f fakeTx) WithinTx(ctx context.Context, fn func(ctx context.Context) error
 }
 
 type fakeAuditRecorder struct {
-	entries []AuditEntry
+	entries []auditlog.Entry
 	err     error
 }
 
-func (f *fakeAuditRecorder) Record(_ context.Context, entry AuditEntry) error {
+func (f *fakeAuditRecorder) Record(_ context.Context, entry auditlog.Entry) error {
 	if f.err != nil {
 		return f.err
 	}
@@ -1409,24 +1410,24 @@ func TestActiveSessionsRevokePurgeAndAvatarURL(t *testing.T) {
 		t.Fatalf("Login(3) error = %v", err)
 	}
 
-	sessions, err := svc.ListActiveUserSessions(t.Context(), adminID)
+	sessions, err := svc.listActiveUserSessions(t.Context(), adminID)
 	if err != nil {
-		t.Fatalf("ListActiveUserSessions: %v", err)
+		t.Fatalf("listActiveUserSessions: %v", err)
 	}
 	if len(sessions) != 3 {
 		t.Fatalf("active sessions = %d, want 3", len(sessions))
 	}
 
 	// Cross-user revocation must return false and leave session untouched.
-	ok, err := svc.RevokeUserSession(t.Context(), uuid.Must(uuid.NewV7()), claims2.SessionID)
+	ok, err := svc.revokeUserSession(t.Context(), uuid.Must(uuid.NewV7()), claims2.SessionID)
 	if err != nil || ok {
-		t.Fatalf("cross-user RevokeUserSession = (%v, %v), want (false, nil)", ok, err)
+		t.Fatalf("cross-user revokeUserSession = (%v, %v), want (false, nil)", ok, err)
 	}
 
 	// Revoking session 2 immediately invalidates session 2 refresh token.
-	ok, err = svc.RevokeUserSession(t.Context(), adminID, claims2.SessionID)
+	ok, err = svc.revokeUserSession(t.Context(), adminID, claims2.SessionID)
 	if err != nil || !ok {
-		t.Fatalf("RevokeUserSession(2) = (%v, %v), want (true, nil)", ok, err)
+		t.Fatalf("revokeUserSession(2) = (%v, %v), want (true, nil)", ok, err)
 	}
 	if _, err := svc.Refresh(t.Context(), RefreshInput{RefreshToken: login2.RefreshToken}); err == nil {
 		t.Fatal("expected revoked session 2 refresh to fail")
@@ -1448,7 +1449,7 @@ func TestActiveSessionsRevokePurgeAndAvatarURL(t *testing.T) {
 	if err := svc.RevokeAllUserSessions(t.Context(), adminID); err != nil {
 		t.Fatalf("RevokeAllUserSessions: %v", err)
 	}
-	remaining, err := svc.ListActiveUserSessions(t.Context(), adminID)
+	remaining, err := svc.listActiveUserSessions(t.Context(), adminID)
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("remaining active sessions = (%d, %v), want (0, nil)", len(remaining), err)
 	}
@@ -1514,4 +1515,259 @@ func TestAccountRateLimiterDeterministicEviction(t *testing.T) {
 	if len(lim.buckets) != minCap {
 		t.Fatalf("bucket count = %d, want %d after eviction", len(lim.buckets), minCap)
 	}
+}
+
+func TestProfileSessionLifecycleAndEnsureActiveCaller(t *testing.T) {
+	svc, _, idProvider, _, auditRec := newTestAuthHarnessWithAudit(t)
+
+	var adminID uuid.UUID
+	for id := range idProvider.users {
+		adminID = id
+	}
+
+	login1, err := svc.Login(t.Context(), LoginInput{
+		Identifier: "admin",
+		Password:   "correct-password-123",
+		ClientIP:   "10.0.0.1",
+		UserAgent:  "DeviceOne",
+	})
+	if err != nil {
+		t.Fatalf("Login(1): %v", err)
+	}
+	claims1, err := svc.jwt.Verify(login1.AccessToken)
+	if err != nil {
+		t.Fatalf("Verify(1): %v", err)
+	}
+	if claims1.Username != "admin" {
+		t.Fatalf("claims1.Username = %q, want admin", claims1.Username)
+	}
+
+	login2, err := svc.Login(t.Context(), LoginInput{
+		Identifier: "admin",
+		Password:   "correct-password-123",
+		ClientIP:   "10.0.0.2",
+		UserAgent:  "DeviceTwo",
+	})
+	if err != nil {
+		t.Fatalf("Login(2): %v", err)
+	}
+	claims2, err := svc.jwt.Verify(login2.AccessToken)
+	if err != nil {
+		t.Fatalf("Verify(2): %v", err)
+	}
+
+	// EnsureActiveCaller accepts active user+session and rejects nil/unknown/disabled.
+	if err := svc.EnsureActiveCaller(t.Context(), adminID, claims1.SessionID); err != nil {
+		t.Fatalf("EnsureActiveCaller(active): %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		uid  uuid.UUID
+		sid  uuid.UUID
+	}{
+		{"nil user", uuid.Nil, claims1.SessionID},
+		{"unknown user", uuid.Must(uuid.NewV7()), claims1.SessionID},
+		{"nil session", adminID, uuid.Nil},
+		{"unknown session", adminID, uuid.Must(uuid.NewV7())},
+	} {
+		err := svc.EnsureActiveCaller(t.Context(), tc.uid, tc.sid)
+		appErr, ok := apperr.As(err)
+		if !ok || appErr.Status != http.StatusUnauthorized {
+			t.Fatalf("EnsureActiveCaller(%s) = %v, want 401", tc.name, err)
+		}
+	}
+
+	// Seed a second active user with their own active session to verify cross-user IDOR isolation.
+	bobID := uuid.Must(uuid.NewV7())
+	adminRec := idProvider.users[adminID]
+	idProvider.users[bobID] = UserCredentials{
+		User: User{
+			ID:          bobID,
+			Username:    "bob",
+			Email:       "bob@example.com",
+			DisplayName: "Bob",
+			Status:      userStatusActive,
+		},
+		PasswordHash: adminRec.PasswordHash,
+	}
+	bobLogin, err := svc.Login(t.Context(), LoginInput{
+		Identifier: "bob",
+		Password:   "correct-password-123",
+		ClientIP:   "10.0.0.99",
+		UserAgent:  "BobDevice",
+	})
+	if err != nil {
+		t.Fatalf("Login(bob): %v", err)
+	}
+	bobClaims, err := svc.jwt.Verify(bobLogin.AccessToken)
+	if err != nil {
+		t.Fatalf("Verify(bob): %v", err)
+	}
+
+	// ListProfileSessions pins current session first and never leaks another user's session.
+	list, err := svc.ListProfileSessions(t.Context(), adminID, claims1.SessionID)
+	if err != nil {
+		t.Fatalf("ListProfileSessions: %v", err)
+	}
+	if len(list) != 2 || !list[0].IsCurrent || list[0].ID != claims1.SessionID {
+		t.Fatalf("ListProfileSessions = %+v, want 2 with current first", list)
+	}
+	for _, sess := range list {
+		if sess.ID == bobClaims.SessionID {
+			t.Fatalf("admin session list leaked bob's session %s", bobClaims.SessionID)
+		}
+	}
+
+	// Cross-user RevokeProfileSession must return 404 PROFILE_SESSION_NOT_FOUND and leave bob's session active.
+	err = svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+		SessionID:        bobClaims.SessionID,
+	})
+	if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusNotFound || appErr.Code != ErrCodeProfileSessionNotFound {
+		t.Fatalf("RevokeProfileSession(bob) = %v, want 404 %s", err, ErrCodeProfileSessionNotFound)
+	}
+	if active, checkErr := svc.IsSessionActive(t.Context(), bobID, bobClaims.SessionID); checkErr != nil || !active {
+		t.Fatalf("bob session must remain active after cross-user revoke attempt: active=%v err=%v", active, checkErr)
+	}
+
+	// Revoking current session returns 409 PROFILE_CURRENT_SESSION_REVOKE_FORBIDDEN.
+	err = svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+		SessionID:        claims1.SessionID,
+	})
+	if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusConflict || appErr.Code != ErrCodeProfileCurrentSessionRevoke {
+		t.Fatalf("RevokeProfileSession(current) = %v, want 409 %s", err, ErrCodeProfileCurrentSessionRevoke)
+	}
+
+	// Revoking nil or unknown session returns 404 PROFILE_SESSION_NOT_FOUND.
+	for _, target := range []uuid.UUID{uuid.Nil, uuid.Must(uuid.NewV7())} {
+		err = svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+			UserID:           adminID,
+			CurrentSessionID: claims1.SessionID,
+			SessionID:        target,
+		})
+		if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusNotFound || appErr.Code != ErrCodeProfileSessionNotFound {
+			t.Fatalf("RevokeProfileSession(%s) = %v, want 404 %s", target, err, ErrCodeProfileSessionNotFound)
+		}
+	}
+
+	// Revoke non-current session succeeds and records audit.
+	if err := svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+		SessionID:        claims2.SessionID,
+	}); err != nil {
+		t.Fatalf("RevokeProfileSession(2): %v", err)
+	}
+	lastAudit := auditRec.entries[len(auditRec.entries)-1]
+	if lastAudit.Action != auditActionProfileSessionRevoke || lastAudit.ResourceID != claims2.SessionID.String() {
+		t.Fatalf("unexpected revoke audit: %+v", lastAudit)
+	}
+
+	assertAppErr := func(label string, err error, wantStatus int, wantCode string) {
+		t.Helper()
+		appErr, ok := apperr.As(err)
+		if !ok || appErr.Status != wantStatus || appErr.Code != wantCode {
+			t.Fatalf("%s err = %v, want %d %s", label, err, wantStatus, wantCode)
+		}
+	}
+
+	// Revoked session 2 cannot list, single-revoke, or bulk-revoke session 1.
+	_, err = svc.ListProfileSessions(t.Context(), adminID, claims2.SessionID)
+	assertAppErr("revoked ListProfileSessions", err, http.StatusUnauthorized, apperr.CodeUnauthorized)
+	err = svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+		UserID:           adminID,
+		CurrentSessionID: claims2.SessionID,
+		SessionID:        claims1.SessionID,
+	})
+	assertAppErr("revoked RevokeProfileSession", err, http.StatusUnauthorized, apperr.CodeUnauthorized)
+	_, err = svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
+		UserID:           adminID,
+		CurrentSessionID: claims2.SessionID,
+	})
+	assertAppErr("revoked RevokeOtherProfileSessions", err, http.StatusUnauthorized, apperr.CodeUnauthorized)
+	if active, checkErr := svc.IsSessionActive(t.Context(), adminID, claims1.SessionID); checkErr != nil || !active {
+		t.Fatalf("session 1 must remain active after revoked caller attempt: active=%v err=%v", active, checkErr)
+	}
+
+	// Login 3rd session and test RevokeOtherProfileSessions (including 0-remaining idempotency).
+	if _, err := svc.Login(t.Context(), LoginInput{
+		Identifier: "admin",
+		Password:   "correct-password-123",
+		ClientIP:   "10.0.0.3",
+		UserAgent:  "DeviceThree",
+	}); err != nil {
+		t.Fatalf("Login(3): %v", err)
+	}
+	count, err := svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+	})
+	if err != nil || count != 1 {
+		t.Fatalf("RevokeOtherProfileSessions = (%d, %v), want (1, nil)", count, err)
+	}
+	if active, checkErr := svc.IsSessionActive(t.Context(), bobID, bobClaims.SessionID); checkErr != nil || !active {
+		t.Fatalf("bob session must remain active after admin RevokeOtherProfileSessions: active=%v err=%v", active, checkErr)
+	}
+	auditsBeforeZero := len(auditRec.entries)
+	if zeroCount, err := svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+	}); err != nil || zeroCount != 0 || len(auditRec.entries) != auditsBeforeZero {
+		t.Fatalf("RevokeOtherProfileSessions(0) = (%d, %v, delta=%d), want (0, nil, 0)", zeroCount, err, len(auditRec.entries)-auditsBeforeZero)
+	}
+
+	// Disabled account returns 403 AUTH_ACCOUNT_DISABLED across all session methods
+	// (including revoking current session, which must prioritize 403 over 409).
+	rec := idProvider.users[adminID]
+	rec.User.Status = userStatusDisabled
+	idProvider.users[adminID] = rec
+	assertAppErr("disabled EnsureActiveCaller", svc.EnsureActiveCaller(t.Context(), adminID, claims1.SessionID), http.StatusForbidden, ErrCodeAccountDisabled)
+	_, err = svc.ListProfileSessions(t.Context(), adminID, claims1.SessionID)
+	assertAppErr("disabled ListProfileSessions", err, http.StatusForbidden, ErrCodeAccountDisabled)
+	_, err = svc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+	})
+	assertAppErr("disabled RevokeOtherProfileSessions", err, http.StatusForbidden, ErrCodeAccountDisabled)
+	err = svc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+		SessionID:        claims1.SessionID,
+	})
+	assertAppErr("disabled RevokeProfileSession(current)", err, http.StatusForbidden, ErrCodeAccountDisabled)
+
+	// Missing/soft-deleted user returns 401 AUTH_UNAUTHORIZED.
+	unknownUID := uuid.Must(uuid.NewV7())
+	assertAppErr("missing user EnsureActiveCaller", svc.EnsureActiveCaller(t.Context(), unknownUID, claims1.SessionID), http.StatusUnauthorized, apperr.CodeUnauthorized)
+	_, err = svc.ListProfileSessions(t.Context(), unknownUID, claims1.SessionID)
+	assertAppErr("missing user ListProfileSessions", err, http.StatusUnauthorized, apperr.CodeUnauthorized)
+
+	// Missing identity provider or tx runner fails closed with 500 INTERNAL_ERROR.
+	nilIdentitySvc := &Service{store: svc.store, tx: svc.tx}
+	assertAppErr("nil identity EnsureActiveCaller", nilIdentitySvc.EnsureActiveCaller(t.Context(), adminID, claims1.SessionID), http.StatusInternalServerError, apperr.CodeInternal)
+
+	nilTxSvc := &Service{store: svc.store, identity: idProvider}
+	err = nilTxSvc.RevokeProfileSession(t.Context(), RevokeSessionInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+		SessionID:        claims2.SessionID,
+	})
+	assertAppErr("nil tx RevokeProfileSession", err, http.StatusInternalServerError, apperr.CodeInternal)
+	_, err = nilTxSvc.RevokeOtherProfileSessions(t.Context(), RevokeOtherSessionsInput{
+		UserID:           adminID,
+		CurrentSessionID: claims1.SessionID,
+	})
+	assertAppErr("nil tx RevokeOtherProfileSessions", err, http.StatusInternalServerError, apperr.CodeInternal)
+
+	// Non-*apperr.Error returned by cross-module dependencies must be wrapped into 500 INTERNAL_ERROR.
+	idProvider.getByIDErr = errors.New("raw identity db failure")
+	assertAppErr("raw identity err EnsureActiveCaller", svc.EnsureActiveCaller(t.Context(), adminID, claims1.SessionID), http.StatusInternalServerError, apperr.CodeInternal)
+	_, err = svc.ListProfileSessions(t.Context(), adminID, claims1.SessionID)
+	assertAppErr("raw identity err ListProfileSessions", err, http.StatusInternalServerError, apperr.CodeInternal)
+	_, err = svc.Me(t.Context(), adminID, claims1.SessionID)
+	assertAppErr("raw identity err Me", err, http.StatusInternalServerError, apperr.CodeInternal)
+	idProvider.getByIDErr = nil
 }

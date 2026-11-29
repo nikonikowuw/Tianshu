@@ -116,6 +116,70 @@ func (h *Handler) me(c *gin.Context) {
 	c.JSON(http.StatusOK, toMeResponse(res))
 }
 
+func (h *Handler) listProfileSessions(c *gin.Context) {
+	identity, _, ok := extractAuthIdentityAndMeta(c)
+	if !ok {
+		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+		return
+	}
+
+	sessions, err := h.service.ListProfileSessions(c.Request.Context(), identity.UserID, identity.SessionID)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	c.JSON(http.StatusOK, toSessionsListResponse(sessions))
+}
+
+func (h *Handler) revokeProfileSession(c *gin.Context) {
+	identity, meta, ok := extractAuthIdentityAndMeta(c)
+	if !ok {
+		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+		return
+	}
+
+	sessionID, err := parseIDParam(c)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	if err := h.service.RevokeProfileSession(c.Request.Context(), RevokeSessionInput{
+		UserID:           identity.UserID,
+		CurrentSessionID: identity.SessionID,
+		SessionID:        sessionID,
+		Meta:             meta,
+	}); err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	c.Status(http.StatusNoContent)
+}
+
+func (h *Handler) revokeOtherProfileSessions(c *gin.Context) {
+	identity, meta, ok := extractAuthIdentityAndMeta(c)
+	if !ok {
+		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+		return
+	}
+
+	count, err := h.service.RevokeOtherProfileSessions(c.Request.Context(), RevokeOtherSessionsInput{
+		UserID:           identity.UserID,
+		CurrentSessionID: identity.SessionID,
+		Meta:             meta,
+	})
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	c.JSON(http.StatusOK, revokeOtherSessionsResponse{
+		RevokedSessions: count,
+	})
+}
+
 func (h *Handler) setRefreshCookie(c *gin.Context, token string) {
 	maxAge := int(h.service.refreshTokenTTL().Seconds())
 	c.SetSameSite(http.SameSiteLaxMode)

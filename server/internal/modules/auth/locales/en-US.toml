@@ -4,3 +4,5 @@ AUTH_ACCOUNT_DISABLED = "Your account has been disabled, please contact an admin
 AUTH_TOKEN_EXPIRED = "Access token has expired, please refresh your session or sign in again"
 AUTH_REFRESH_REUSED = "Refresh token reuse detected; session has been revoked, please sign in again"
 AUTH_ORIGIN_REJECTED = "Request origin is not allowed"
+PROFILE_SESSION_NOT_FOUND = "Active session was not found or has already expired"
+PROFILE_CURRENT_SESSION_REVOKE_FORBIDDEN = "Cannot revoke the current session directly; please sign out instead"

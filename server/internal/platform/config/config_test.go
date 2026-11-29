@@ -307,6 +307,27 @@ func TestAuthLoginRateLimitConfig(t *testing.T) {
 			t.Fatal("expected LoadWithExplicit() validation error for TIANSHU_AUTH__LOGIN_RATE_LIMIT=0")
 		}
 	})
+
+	t.Run("validates endpoint rate limits", func(t *testing.T) {
+		for _, badVal := range []int{-1, 0} {
+			for _, tc := range []struct {
+				name   string
+				mutate func(*config.Config, int)
+			}{
+				{"setup_rate_limit", func(c *config.Config, v int) { c.Server.SetupRateLimit = v }},
+				{"password_change_rate_limit", func(c *config.Config, v int) { c.Server.PasswordChangeRateLimit = v }},
+				{"refresh_rate_limit", func(c *config.Config, v int) { c.Auth.RefreshRateLimit = v }},
+				{"logout_rate_limit", func(c *config.Config, v int) { c.Auth.LogoutRateLimit = v }},
+				{"upload_rate_limit", func(c *config.Config, v int) { c.Storage.UploadRateLimit = v }},
+			} {
+				cfg := config.Default()
+				tc.mutate(&cfg, badVal)
+				if err := cfg.Validate(); err == nil {
+					t.Fatalf("expected validation error for %s=%d", tc.name, badVal)
+				}
+			}
+		}
+	})
 }
 
 func TestServerRateLimitAndBodyLimitConfig(t *testing.T) {

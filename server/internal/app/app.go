@@ -71,33 +71,9 @@ type Options struct {
 func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 	log := logger.New(cfg.App.Env, cfg.Log.Level, nil)
 
-	bundle, err := i18n.NewBundle()
+	bundle, err := initI18nBundle()
 	if err != nil {
-		return nil, fmt.Errorf("init i18n bundle: %w", err)
-	}
-	if err := bundle.RegisterFS("access", access.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register access locales: %w", err)
-	}
-	if err := bundle.RegisterFS("identity", identity.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register identity locales: %w", err)
-	}
-	if err := bundle.RegisterFS("setup", setup.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register setup locales: %w", err)
-	}
-	if err := bundle.RegisterFS("auth", auth.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register auth locales: %w", err)
-	}
-	if err := bundle.RegisterFS("audit", audit.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register audit locales: %w", err)
-	}
-	if err := bundle.RegisterFS("files", files.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register files locales: %w", err)
-	}
-	if err := bundle.RegisterFS("dashboard", dashboard.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register dashboard locales: %w", err)
-	}
-	if err := bundle.Validate(); err != nil {
-		return nil, fmt.Errorf("validate i18n bundle: %w", err)
+		return nil, err
 	}
 
 	hasher, err := security.NewPasswordHasher(security.DefaultArgon2Params())
@@ -131,125 +107,8 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 
 	storeReg, err := initStorage(ctx, cfg.Storage, log)
 	if err != nil {
-		if pool != nil {
-			pool.Close()
-		}
-		_ = memCache.Close()
+		closeInitResources(pool, memCache, nil)
 		return nil, err
-	}
-
-	var (
-		accessSvc        *access.Service
-		accessHandler    *access.Handler
-		identitySvc      *identity.Service
-		identityHandler  *identity.Handler
-		auditSvc         *audit.Service
-		auditHandler     *audit.Handler
-		filesSvc         *files.Service
-		filesHandler     *files.Handler
-		authSvc          *auth.Service
-		authHandler      *auth.Handler
-		dashboardHandler *dashboard.Handler
-		setupHandler     *setup.Handler
-	)
-	if pool != nil {
-		auditSvc = audit.NewService(pool)
-		auditHandler = audit.NewHandler(auditSvc)
-
-		identitySessionMgr := &identitySessionAdapter{}
-		identityAccess := &identityAccessAdapter{}
-		identityFiles := &identityFilesAdapter{}
-		identitySvc = identity.NewService(pool, hasher, identity.ServiceDeps{
-			Tx:       tx,
-			Roles:    identityAccess,
-			Sessions: identitySessionMgr,
-			Files:    identityFiles,
-			Audit:    &identityAuditAdapter{svc: auditSvc},
-			Log:      log,
-		})
-
-		accessSvc = access.NewService(pool, access.ServiceDeps{
-			Tx:     tx,
-			Cache:  memCache,
-			I18n:   bundle,
-			Audit:  &accessAuditAdapter{svc: auditSvc},
-			Actors: &accessActorAdapter{svc: identitySvc},
-			Log:    log,
-		})
-		identityAccess.svc = accessSvc
-		if err := accessSvc.SyncCatalog(ctx); err != nil {
-			closeInitResources(pool, memCache, storeReg)
-			return nil, fmt.Errorf("sync access catalog: %w", err)
-		}
-		accessHandler = access.NewHandler(accessSvc, bundle)
-		identityHandler = identity.NewHandler(identitySvc, bundle)
-
-		setupSvc := setup.NewService(
-			&setupIdentityAdapter{svc: identitySvc},
-			accessSvc,
-			tx,
-			&setupAuditAdapter{svc: auditSvc},
-			log,
-		)
-		if err := setupSvc.BootstrapFromEnv(ctx, cfg.Bootstrap); err != nil {
-			closeInitResources(pool, memCache, storeReg)
-			return nil, fmt.Errorf("bootstrap initial admin: %w", err)
-		}
-		setupHandler = setup.NewHandler(setupSvc)
-
-		signedURLSecret := strings.TrimSpace(cfg.Storage.SignedURLSecret)
-		if signedURLSecret == "" {
-			// Empty falls back to the JWT secret so existing deployments keep working;
-			// production clusters should set a dedicated secret for independent rotation.
-			signedURLSecret = cfg.Auth.JWTSecret
-		}
-		filesSvc = files.NewService(
-			pool,
-			storeReg,
-			files.ServiceConfig{
-				MaxFileSizeBytes:    cfg.Storage.MaxFileSizeBytes,
-				MaxAvatarSizeBytes:  cfg.Storage.MaxAvatarSizeBytes,
-				AllowedMIMETypes:    cfg.Storage.AllowedMIMETypes,
-				SignedURLSecret:     signedURLSecret,
-				SignedURLTTL:        cfg.Storage.SignedURLTTL,
-				SignedURLPathPrefix: apiV1Prefix + "/files/signed/",
-			},
-			files.ServiceDeps{
-				Tx:           tx,
-				Actors:       &filesActorAdapter{svc: identitySvc},
-				AvatarRef:    &filesAvatarRefAdapter{svc: identitySvc},
-				AvatarCaller: &filesAvatarCallerAdapter{svc: identitySvc},
-				Audit:        &filesAuditAdapter{svc: auditSvc},
-				Log:          log,
-			},
-		)
-		identityFiles.svc = filesSvc
-		filesHandler = files.NewHandler(filesSvc)
-
-		authSvc = auth.NewService(
-			cfg.Auth,
-			pool,
-			auth.ServiceDeps{
-				Identity:     &authIdentityAdapter{svc: identitySvc},
-				Access:       &authAccessAdapter{svc: accessSvc},
-				Hasher:       hasher,
-				JWT:          jwtMgr,
-				Tx:           tx,
-				Cache:        memCache,
-				Audit:        &authAuditAdapter{svc: auditSvc},
-				AvatarSigner: &authAvatarSignerAdapter{svc: filesSvc},
-				Log:          log,
-			},
-		)
-		identitySessionMgr.svc = authSvc
-		var authAllowedOrigins []string
-		if cfg.CORS.Enabled {
-			authAllowedOrigins = cfg.CORS.AllowedOrigins
-		}
-		authHandler = auth.NewHandler(authSvc, authAllowedOrigins, apiV1Prefix+"/auth")
-
-		dashboardSvc := dashboard.NewService(pool)
-		dashboardHandler = dashboard.NewHandler(dashboardSvc)
 	}
 
 	engine, err := httpserver.NewEngine(httpserver.Options{
@@ -266,28 +125,25 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 	}
 
 	application := &App{
-		cfg:              cfg,
-		log:              log,
-		i18n:             bundle,
-		hasher:           hasher,
-		jwt:              jwtMgr,
-		db:               pool,
-		tx:               tx,
-		cache:            memCache,
-		storage:          storeReg,
-		access:           accessSvc,
-		accessHandler:    accessHandler,
-		identity:         identitySvc,
-		identityHandler:  identityHandler,
-		audit:            auditSvc,
-		auditHandler:     auditHandler,
-		files:            filesSvc,
-		filesHandler:     filesHandler,
-		auth:             authSvc,
-		authHandler:      authHandler,
-		dashboardHandler: dashboardHandler,
-		setupHandler:     setupHandler,
-		engine:           engine,
+		cfg:     cfg,
+		log:     log,
+		i18n:    bundle,
+		hasher:  hasher,
+		jwt:     jwtMgr,
+		db:      pool,
+		tx:      tx,
+		cache:   memCache,
+		storage: storeReg,
+		engine:  engine,
+	}
+	if pool != nil {
+		if err := application.initModules(ctx, moduleInitOptions{
+			syncAccessCatalog: true,
+			bootstrapAdmin:    true,
+		}); err != nil {
+			closeInitResources(pool, memCache, storeReg)
+			return nil, err
+		}
 	}
 	application.registerRoutes()
 
@@ -305,6 +161,154 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 // Engine returns the wired Gin engine for HTTP contract tests.
 func (a *App) Engine() *gin.Engine {
 	return a.engine
+}
+
+type moduleInitOptions struct {
+	syncAccessCatalog bool
+	bootstrapAdmin    bool
+}
+
+func initI18nBundle() (*i18n.Bundle, error) {
+	bundle, err := i18n.NewBundle()
+	if err != nil {
+		return nil, fmt.Errorf("init i18n bundle: %w", err)
+	}
+	if err := bundle.RegisterFS("access", access.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register access locales: %w", err)
+	}
+	if err := bundle.RegisterFS("identity", identity.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register identity locales: %w", err)
+	}
+	if err := bundle.RegisterFS("setup", setup.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register setup locales: %w", err)
+	}
+	if err := bundle.RegisterFS("auth", auth.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register auth locales: %w", err)
+	}
+	if err := bundle.RegisterFS("audit", audit.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register audit locales: %w", err)
+	}
+	if err := bundle.RegisterFS("files", files.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register files locales: %w", err)
+	}
+	if err := bundle.RegisterFS("dashboard", dashboard.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register dashboard locales: %w", err)
+	}
+	if err := bundle.Validate(); err != nil {
+		return nil, fmt.Errorf("validate i18n bundle: %w", err)
+	}
+	return bundle, nil
+}
+
+func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
+	auditSvc := audit.NewService(a.db)
+
+	accessSvc := access.NewService(a.db, access.ServiceDeps{
+		Tx:    a.tx,
+		Cache: a.cache,
+		I18n:  a.i18n,
+		Audit: auditSvc,
+		Log:   a.log,
+	})
+	if opts.syncAccessCatalog {
+		if err := accessSvc.SyncCatalog(ctx); err != nil {
+			return fmt.Errorf("sync access catalog: %w", err)
+		}
+	}
+
+	identitySessionMgr := &identitySessionAdapter{}
+	identityFiles := &identityFilesAdapter{}
+	identitySvc := identity.NewService(a.db, a.hasher, identity.ServiceDeps{
+		Tx:       a.tx,
+		Roles:    &identityAccessAdapter{svc: accessSvc},
+		Sessions: identitySessionMgr,
+		Files:    identityFiles,
+		Audit:    auditSvc,
+		Log:      a.log,
+	})
+
+	setupSvc := setup.NewService(setup.ServiceDeps{
+		Identity: &setupIdentityAdapter{svc: identitySvc},
+		Roles:    accessSvc,
+		Tx:       a.tx,
+		Audit:    auditSvc,
+		Log:      a.log,
+	})
+	if opts.bootstrapAdmin {
+		if err := setupSvc.BootstrapFromEnv(ctx, a.cfg.Bootstrap); err != nil {
+			return fmt.Errorf("bootstrap initial admin: %w", err)
+		}
+	}
+
+	signedURLSecret := strings.TrimSpace(a.cfg.Storage.SignedURLSecret)
+	if signedURLSecret == "" {
+		// Empty falls back to the JWT secret so existing deployments keep working;
+		// production clusters should set a dedicated secret for independent rotation.
+		signedURLSecret = a.cfg.Auth.JWTSecret
+	}
+	filesSvc := files.NewService(
+		a.db,
+		a.storage,
+		files.ServiceConfig{
+			MaxFileSizeBytes:    a.cfg.Storage.MaxFileSizeBytes,
+			MaxAvatarSizeBytes:  a.cfg.Storage.MaxAvatarSizeBytes,
+			UploadRateLimit:     a.cfg.Storage.UploadRateLimit,
+			AllowedMIMETypes:    a.cfg.Storage.AllowedMIMETypes,
+			SignedURLSecret:     signedURLSecret,
+			SignedURLTTL:        a.cfg.Storage.SignedURLTTL,
+			SignedURLPathPrefix: apiV1Prefix + "/files/signed/",
+		},
+		files.ServiceDeps{
+			Tx:        a.tx,
+			Actors:    &filesActorAdapter{svc: identitySvc},
+			AvatarRef: &filesAvatarRefAdapter{svc: identitySvc},
+			Audit:     auditSvc,
+			Log:       a.log,
+		},
+	)
+	identityFiles.svc = filesSvc
+
+	authSvc := auth.NewService(
+		a.cfg.Auth,
+		a.db,
+		auth.ServiceDeps{
+			Identity:     &authIdentityAdapter{svc: identitySvc},
+			Access:       &authAccessAdapter{svc: accessSvc},
+			Hasher:       a.hasher,
+			JWT:          a.jwt,
+			Tx:           a.tx,
+			Cache:        a.cache,
+			Audit:        auditSvc,
+			AvatarSigner: &authAvatarSignerAdapter{svc: filesSvc},
+			Log:          a.log,
+		},
+	)
+	identitySessionMgr.svc = authSvc
+
+	var authAllowedOrigins []string
+	if a.cfg.CORS.Enabled {
+		authAllowedOrigins = a.cfg.CORS.AllowedOrigins
+	}
+
+	dashboardSvc := dashboard.NewService(a.db, dashboard.ServiceDeps{Tx: a.tx})
+
+	a.audit = auditSvc
+	a.auditHandler = audit.NewHandler(auditSvc)
+	a.access = accessSvc
+	a.accessHandler = access.NewHandler(accessSvc, a.i18n)
+	a.identity = identitySvc
+	a.identityHandler = identity.NewHandler(identitySvc, a.i18n, identity.HandlerOptions{
+		PasswordChangeRateLimit: a.cfg.Server.PasswordChangeRateLimit,
+	})
+	a.setupHandler = setup.NewHandler(setupSvc, setup.HandlerOptions{
+		InitRateLimit: a.cfg.Server.SetupRateLimit,
+	})
+	a.files = filesSvc
+	a.filesHandler = files.NewHandler(filesSvc)
+	a.auth = authSvc
+	a.authHandler = auth.NewHandler(authSvc, authAllowedOrigins, apiV1Prefix+"/auth")
+	a.dashboardHandler = dashboard.NewHandler(dashboardSvc)
+	return nil
 }
 
 // Run starts the HTTP server and blocks until ctx is canceled or a fatal serve error occurs.

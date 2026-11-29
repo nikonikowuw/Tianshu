@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
 )
 
@@ -75,19 +76,8 @@ type Entry struct {
 	CreatedAt     time.Time
 }
 
-// RecordInput defines the domain payload required to append an audit log entry.
-type RecordInput struct {
-	ActorID       *uuid.UUID
-	ActorUsername string
-	Action        string
-	Resource      string
-	ResourceID    string
-	Status        string
-	IPAddress     string
-	UserAgent     string
-	RequestID     string
-	Metadata      map[string]any
-}
+// RecordInput aliases the shared cross-module audit entry payload.
+type RecordInput = auditlog.Entry
 
 // ListFilter defines validated query parameters for listing audit logs.
 type ListFilter struct {

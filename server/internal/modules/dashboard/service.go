@@ -2,11 +2,13 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"tianshu/internal/platform/database"
 	"tianshu/internal/shared/apperr"
 )
 
@@ -19,18 +21,27 @@ const (
 // Service computes read-only dashboard overview metrics from PostgreSQL.
 type Service struct {
 	store       store
+	tx          ReadTxRunner
 	now         func() time.Time
 	recentLimit int32
 }
 
 // NewService creates a dashboard Service backed by PostgreSQL.
-func NewService(pool *pgxpool.Pool) *Service {
-	return newServiceWithStore(newStore(pool))
+func NewService(pool *pgxpool.Pool, deps ...ServiceDeps) *Service {
+	var d ServiceDeps
+	if len(deps) > 0 {
+		d = deps[0]
+	}
+	if d.Tx == nil && pool != nil {
+		d.Tx = database.NewTxManager(pool)
+	}
+	return newServiceWithStore(newStore(pool), d.Tx)
 }
 
-func newServiceWithStore(st store) *Service {
+func newServiceWithStore(st store, tx ReadTxRunner) *Service {
 	return &Service{
 		store:       st,
+		tx:          tx,
 		now:         time.Now,
 		recentLimit: defaultRecentLimit,
 	}
@@ -61,34 +72,38 @@ func (s *Service) Summary(ctx context.Context, input SummaryInput) (Summary, err
 		recent         []RecentActivityItem
 	)
 
-	err := s.store.WithinReadTx(ctx, func(ctx context.Context, st store) error {
+	if s.tx == nil {
+		return Summary{}, apperr.Internal(errors.New("dashboard service: read tx runner not configured"))
+	}
+
+	err := s.tx.WithinReadTx(ctx, func(txCtx context.Context) error {
 		var err error
-		userStats, err = st.GetUserStats(ctx, newUsersSince)
+		userStats, err = s.store.GetUserStats(txCtx, newUsersSince)
 		if err != nil {
 			return apperr.Internal(fmt.Errorf("load dashboard user stats: %w", err))
 		}
 
-		roleStats, err = st.GetRoleStats(ctx)
+		roleStats, err = s.store.GetRoleStats(txCtx)
 		if err != nil {
 			return apperr.Internal(fmt.Errorf("load dashboard role stats: %w", err))
 		}
 
-		fileStats, err = st.GetFileStats(ctx)
+		fileStats, err = s.store.GetFileStats(txCtx)
 		if err != nil {
 			return apperr.Internal(fmt.Errorf("load dashboard file stats: %w", err))
 		}
 
-		activeSessions, err = st.CountActiveSessions(ctx, now)
+		activeSessions, err = s.store.CountActiveSessions(txCtx, now)
 		if err != nil {
 			return apperr.Internal(fmt.Errorf("load dashboard active sessions: %w", err))
 		}
 
-		rawTrend, err = st.ListDailyAuditActivity(ctx, rangeStart, rangeEnd)
+		rawTrend, err = s.store.ListDailyAuditActivity(txCtx, rangeStart, rangeEnd)
 		if err != nil {
 			return apperr.Internal(fmt.Errorf("load dashboard activity trend: %w", err))
 		}
 
-		recent, err = st.ListRecentAuditActivity(ctx, s.recentLimit)
+		recent, err = s.store.ListRecentAuditActivity(txCtx, s.recentLimit)
 		if err != nil {
 			return apperr.Internal(fmt.Errorf("load dashboard recent activity: %w", err))
 		}

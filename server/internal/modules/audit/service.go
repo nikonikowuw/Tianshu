@@ -10,8 +10,11 @@ import (
 
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
 )
+
+var _ auditlog.Recorder = (*Service)(nil)
 
 // Service provides immutable audit log recording, filtered querying, and retention cleanup.
 type Service struct {

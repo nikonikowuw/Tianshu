@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -29,7 +30,7 @@ type httpTestHarness struct {
 	skipAuth       bool
 }
 
-func newHTTPTestHarness(t *testing.T, perms RoutePermissions) *httpTestHarness {
+func newHTTPTestHarness(t *testing.T, perms RoutePermissions, opts ...HandlerOptions) *httpTestHarness {
 	t.Helper()
 
 	fx := newTestFixture(t)
@@ -86,7 +87,7 @@ func newHTTPTestHarness(t *testing.T, perms RoutePermissions) *httpTestHarness {
 		c.Next()
 	})
 
-	handler := NewHandler(fx.svc, bundle)
+	handler := NewHandler(fx.svc, bundle, opts...)
 	handler.RegisterRoutes(api, perms)
 	return h
 }
@@ -607,7 +608,7 @@ func TestIdentityHTTPRoutesContract(t *testing.T) {
 }
 
 func TestProfileHTTPRoutesContract(t *testing.T) {
-	t.Run("all 6 /profile* endpoints enforce 401 (missing/revoked session) and 403 AUTH_ACCOUNT_DISABLED", func(t *testing.T) {
+	t.Run("all 3 /profile* endpoints enforce 401 (missing/revoked session) and 403 AUTH_ACCOUNT_DISABLED", func(t *testing.T) {
 		routes := []struct {
 			method string
 			path   string
@@ -616,9 +617,6 @@ func TestProfileHTTPRoutesContract(t *testing.T) {
 			{http.MethodGet, "/api/v1/profile", nil},
 			{http.MethodPatch, "/api/v1/profile", map[string]any{"displayName": "Test"}},
 			{http.MethodPut, "/api/v1/profile/password", map[string]any{"currentPassword": "password123", "newPassword": "new-password-1"}},
-			{http.MethodGet, "/api/v1/profile/sessions", nil},
-			{http.MethodDelete, "/api/v1/profile/sessions", nil},
-			{http.MethodDelete, "/api/v1/profile/sessions/" + uuid.Must(uuid.NewV7()).String(), nil},
 		}
 
 		h := newHTTPTestHarness(t, denyAllPerms())
@@ -721,100 +719,6 @@ func TestProfileHTTPRoutesContract(t *testing.T) {
 		assertErrorEnvelope(t, badJSON, http.StatusBadRequest, apperr.CodeBadRequest)
 	})
 
-	t.Run("GET and DELETE /profile/sessions enforce current, 422, 404, and bilingual conflict", func(t *testing.T) {
-		h := newHTTPTestHarness(t, denyAllPerms())
-		h.currentActor = h.fx.mgrID
-		h.currentSession = h.fx.mgrSessID
-
-		other1 := uuid.Must(uuid.NewV7())
-		other2 := uuid.Must(uuid.NewV7())
-		h.fx.sessions.activeByUser[h.fx.mgrID] = []UserSession{
-			{ID: h.currentSession, IPAddress: "127.0.0.1", UserAgent: "CurUA"},
-			{ID: other1, IPAddress: "10.0.0.1", UserAgent: "Other1UA"},
-			{ID: other2, IPAddress: "10.0.0.2", UserAgent: "Other2UA"},
-		}
-
-		rec := h.doReq(http.MethodGet, "/api/v1/profile/sessions", "en-US", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /profile/sessions = %d, body=%s", rec.Code, rec.Body.String())
-		}
-		var list struct {
-			Items []struct {
-				ID        string `json:"id"`
-				IsCurrent bool   `json:"isCurrent"`
-			} `json:"items"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
-			t.Fatalf("decode sessions: %v", err)
-		}
-		if len(list.Items) != 3 || !list.Items[0].IsCurrent {
-			t.Fatalf("unexpected sessions list: %+v", list)
-		}
-
-		// Invalid session UUID -> 422; unknown session UUID -> 404.
-		if bad := h.doReq(http.MethodDelete, "/api/v1/profile/sessions/not-a-uuid", "en-US", nil); bad.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("DELETE invalid session uuid = %d, want 422", bad.Code)
-		}
-		if missing := h.doReq(http.MethodDelete, "/api/v1/profile/sessions/"+uuid.Must(uuid.NewV7()).String(), "en-US", nil); missing.Code != http.StatusNotFound {
-			t.Fatalf("DELETE unknown session = %d, want 404", missing.Code)
-		}
-
-		rec = h.doReq(http.MethodDelete, "/api/v1/profile/sessions/"+h.currentSession.String(), "zh-CN", nil)
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("DELETE current session (zh-CN) = %d, want 409", rec.Code)
-		}
-		var zhConflict map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &zhConflict); err != nil {
-			t.Fatalf("decode zh-CN conflict: %v", err)
-		}
-		if _, hasReqID := zhConflict["request_id"]; hasReqID {
-			t.Fatalf("error body must not include request_id: %v", zhConflict)
-		}
-		if _, hasReqID := zhConflict["requestId"]; hasReqID {
-			t.Fatalf("error body must not include requestId: %v", zhConflict)
-		}
-
-		recEN := h.doReq(http.MethodDelete, "/api/v1/profile/sessions/"+h.currentSession.String(), "en-US", nil)
-		if recEN.Code != http.StatusConflict || recEN.Header().Get("X-Request-Id") == "" {
-			t.Fatalf("DELETE current session (en-US) = %d reqID=%q", recEN.Code, recEN.Header().Get("X-Request-Id"))
-		}
-		var enConflict map[string]any
-		if err := json.Unmarshal(recEN.Body.Bytes(), &enConflict); err != nil {
-			t.Fatalf("decode en-US conflict: %v", err)
-		}
-		if zhConflict["code"] != ErrCodeProfileCurrentSessionRevoke || enConflict["code"] != ErrCodeProfileCurrentSessionRevoke {
-			t.Fatalf("conflict codes = (%v, %v)", zhConflict["code"], enConflict["code"])
-		}
-		if zhConflict["message"] == "" || enConflict["message"] == "" || zhConflict["message"] == enConflict["message"] {
-			t.Fatalf("expected distinct bilingual messages, got zh=%q en=%q", zhConflict["message"], enConflict["message"])
-		}
-
-		rec = h.doReq(http.MethodDelete, "/api/v1/profile/sessions/"+other1.String(), "en-US", nil)
-		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
-			t.Fatalf("DELETE other session = %d (len %d), want 204", rec.Code, rec.Body.Len())
-		}
-
-		rec = h.doReq(http.MethodDelete, "/api/v1/profile/sessions", "en-US", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("DELETE other sessions = %d, body=%s", rec.Code, rec.Body.String())
-		}
-		var bulk struct {
-			RevokedSessions int64 `json:"revokedSessions"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &bulk); err != nil || bulk.RevokedSessions != 1 {
-			t.Fatalf("unexpected bulk revoke response: %+v err=%v", bulk, err)
-		}
-
-		// Second bulk revoke when only current session remains returns 200 {"revokedSessions": 0}.
-		rec = h.doReq(http.MethodDelete, "/api/v1/profile/sessions", "en-US", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("second DELETE other sessions = %d, body=%s", rec.Code, rec.Body.String())
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &bulk); err != nil || bulk.RevokedSessions != 0 {
-			t.Fatalf("expected revokedSessions=0, got %+v err=%v", bulk, err)
-		}
-	})
-
 	t.Run("PUT /profile/password enforces 400/422 ShouldBindJSON & unchanged, 200, and bilingual 429", func(t *testing.T) {
 		// Use a dedicated harness for 422 validation checks so the 5/min/user route limiter stays fresh for the 400/200/429 sequence.
 		valHarness := newHTTPTestHarness(t, denyAllPerms())
@@ -877,5 +781,39 @@ func TestProfileHTTPRoutesContract(t *testing.T) {
 			}
 			return limited
 		}, http.StatusTooManyRequests, "RATE_LIMITED")
+	})
+
+	t.Run("HandlerOptions PasswordChangeRateLimit, Nil UUID param, and nil RoutePermissions fail-closed", func(t *testing.T) {
+		h := newHTTPTestHarness(t, RoutePermissions{}, HandlerOptions{PasswordChangeRateLimit: 2})
+
+		// Nil permission middlewares must fail closed with 403 AUTH_FORBIDDEN instead of panicking or bypassing authz.
+		assertErrorEnvelope(t, h.doReq(http.MethodGet, "/api/v1/users", "en-US", nil), http.StatusForbidden, apperr.CodeForbidden)
+		assertErrorEnvelope(t, h.doReq(http.MethodPost, "/api/v1/users", "en-US", map[string]any{}), http.StatusForbidden, apperr.CodeForbidden)
+		assertErrorEnvelope(t, h.doReq(http.MethodPatch, "/api/v1/users/"+uuid.Must(uuid.NewV7()).String(), "en-US", map[string]any{}), http.StatusForbidden, apperr.CodeForbidden)
+		assertErrorEnvelope(t, h.doReq(http.MethodDelete, "/api/v1/users/"+uuid.Must(uuid.NewV7()).String(), "en-US", nil), http.StatusForbidden, apperr.CodeForbidden)
+
+		// Nil UUID path param on /users/:id returns 422 VALIDATION_FAILED consistently with other modules.
+		allowHarness := newHTTPTestHarness(t, allowAllPerms())
+		assertErrorEnvelope(t, allowHarness.doReq(http.MethodGet, "/api/v1/users/"+uuid.Nil.String(), "en-US", nil), http.StatusUnprocessableEntity, apperr.CodeValidationFailed)
+
+		// Custom PasswordChangeRateLimit=2 triggers 429 on 3rd request.
+		for i := range 2 {
+			rec := h.doReq(http.MethodPut, "/api/v1/profile/password", "en-US", map[string]any{
+				"currentPassword": "wrong-password",
+				"newPassword":     "valid-new-password-1",
+			})
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("attempt %d status = %d, want 400", i+1, rec.Code)
+			}
+		}
+		limited := h.doReq(http.MethodPut, "/api/v1/profile/password", "en-US", map[string]any{
+			"currentPassword": "wrong-password",
+			"newPassword":     "valid-new-password-1",
+		})
+		assertErrorEnvelope(t, limited, http.StatusTooManyRequests, apperr.CodeRateLimited)
+		retryAfter, err := strconv.Atoi(limited.Header().Get("Retry-After"))
+		if err != nil || retryAfter <= 0 {
+			t.Fatalf("Retry-After = %q, want positive integer seconds", limited.Header().Get("Retry-After"))
+		}
 	})
 }

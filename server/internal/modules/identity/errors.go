@@ -28,8 +28,6 @@ const (
 	ErrCodeProfileInvalidCurrentPassword = "PROFILE_INVALID_CURRENT_PASSWORD"
 	ErrCodeProfilePasswordUnchanged      = "PROFILE_PASSWORD_UNCHANGED"
 	ErrCodeProfileInvalidAvatar          = "PROFILE_INVALID_AVATAR"
-	ErrCodeProfileSessionNotFound        = "PROFILE_SESSION_NOT_FOUND"
-	ErrCodeProfileCurrentSessionRevoke   = "PROFILE_CURRENT_SESSION_REVOKE_FORBIDDEN"
 
 	// Canonical cross-module code translated by the auth locale catalog so disabled accounts
 	// trigger uniform client-side session clearing across all authenticated endpoints.
@@ -68,14 +66,6 @@ func superAdminProtectedError() *apperr.Error {
 
 func invalidCurrentPasswordError() *apperr.Error {
 	return apperr.BadRequest(ErrCodeProfileInvalidCurrentPassword, nil)
-}
-
-func profileSessionNotFoundError() *apperr.Error {
-	return apperr.NotFound(ErrCodeProfileSessionNotFound)
-}
-
-func currentSessionRevokeError() *apperr.Error {
-	return apperr.Conflict(ErrCodeProfileCurrentSessionRevoke)
 }
 
 func accountDisabledError() *apperr.Error {

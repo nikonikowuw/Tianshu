@@ -31,6 +31,7 @@ import (
 	"tianshu/internal/platform/security"
 	"tianshu/internal/platform/storage"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/pagination"
 	"tianshu/migrations"
 )
@@ -559,8 +560,21 @@ type failingAuditRecorder struct {
 	err error
 }
 
-func (f *failingAuditRecorder) Record(_ context.Context, _ identity.AuditEntry) error {
+func (f *failingAuditRecorder) Record(_ context.Context, _ auditlog.Entry) error {
 	return f.err
+}
+
+type alwaysActiveSessionManager struct{}
+
+func (alwaysActiveSessionManager) RevokeAllUserSessions(context.Context, uuid.UUID) error { return nil }
+func (alwaysActiveSessionManager) IsSessionActive(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return true, nil
+}
+func (alwaysActiveSessionManager) LockActiveSessionForShare(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return true, nil
+}
+func (alwaysActiveSessionManager) RevokeOtherUserSessions(context.Context, uuid.UUID, uuid.UUID) (int64, error) {
+	return 0, nil
 }
 
 func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
@@ -587,10 +601,12 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 		t.Fatalf("SyncCatalog: %v", err)
 	}
 
+	adminSess := uuid.Must(uuid.NewV7())
 	idSvc := identity.NewService(pool, hasher, identity.ServiceDeps{
-		Tx:    tx,
-		Roles: &accessAdapter{svc: accessSvc},
-		Log:   log,
+		Tx:       tx,
+		Roles:    &accessAdapter{svc: accessSvc},
+		Sessions: alwaysActiveSessionManager{},
+		Log:      log,
 	})
 
 	admin, err := idSvc.CreateInitialAdmin(ctx, identity.CreateInitialAdminInput{
@@ -616,20 +632,22 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 
 	// 1. Real Postgres case-insensitive unique conflicts (23505 on uq_users_username_lower / uq_users_email_lower).
 	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username: "ROOT_SQL",
-		Email:    "other@example.com",
-		Password: "password123",
-		ActorID:  &admin.ID,
+		Username:       "ROOT_SQL",
+		Email:          "other@example.com",
+		Password:       "password123",
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	}); err == nil {
 		t.Fatal("expected 409 username conflict")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Code != identity.ErrCodeUsernameConflict {
 		t.Fatalf("expected %s, got %v", identity.ErrCodeUsernameConflict, err)
 	}
 	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username: "distinct_user",
-		Email:    "ROOT.SQL@EXAMPLE.COM",
-		Password: "password123",
-		ActorID:  &admin.ID,
+		Username:       "distinct_user",
+		Email:          "ROOT.SQL@EXAMPLE.COM",
+		Password:       "password123",
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	}); err == nil {
 		t.Fatal("expected 409 email conflict")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Code != identity.ErrCodeEmailConflict {
@@ -638,23 +656,25 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 
 	// 2. ListUsers SQL: ILIKE escaping (%, _, \), status/role filters, all 4 sort columns + NULLS LAST + default sort with order=asc.
 	uSpecial, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:    "alpha_user",
-		Email:       "alpha@example.com",
-		DisplayName: `100%_match\display`,
-		Password:    "password123",
-		Status:      identity.StatusDisabled,
-		RoleIDs:     []uuid.UUID{roleOps.ID},
-		ActorID:     &admin.ID,
+		Username:       "alpha_user",
+		Email:          "alpha@example.com",
+		DisplayName:    `100%_match\display`,
+		Password:       "password123",
+		Status:         identity.StatusDisabled,
+		RoleIDs:        []uuid.UUID{roleOps.ID},
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser(uSpecial): %v", err)
 	}
 	uLoggedIn, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
-		Username:    "zeta_user",
-		Email:       "zeta@example.com",
-		DisplayName: "Plain Display",
-		Password:    "password123",
-		ActorID:     &admin.ID,
+		Username:       "zeta_user",
+		Email:          "zeta@example.com",
+		DisplayName:    "Plain Display",
+		Password:       "password123",
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser(uLoggedIn): %v", err)
@@ -693,9 +713,10 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 	// Duplicate email on UpdateUser triggers real Postgres 23505 -> 409 USERS_EMAIL_CONFLICT.
 	dupEmail := "ALPHA@EXAMPLE.COM"
 	if _, err := idSvc.UpdateUser(ctx, identity.UpdateUserInput{
-		UserID:  uLoggedIn.ID,
-		Email:   &dupEmail,
-		ActorID: &admin.ID,
+		UserID:         uLoggedIn.ID,
+		Email:          &dupEmail,
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	}); err == nil {
 		t.Fatal("expected 409 email conflict on UpdateUser")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Code != identity.ErrCodeEmailConflict {
@@ -728,9 +749,10 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 	// Touch uSpecial so its updated_at is strictly newest, and verify updated_by LEFT JOIN.
 	updatedDisplay := `100%_match\display`
 	if _, err := idSvc.UpdateUser(ctx, identity.UpdateUserInput{
-		UserID:      uSpecial.ID,
-		DisplayName: &updatedDisplay,
-		ActorID:     &admin.ID,
+		UserID:         uSpecial.ID,
+		DisplayName:    &updatedDisplay,
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	}); err != nil {
 		t.Fatalf("touch uSpecial updated_at: %v", err)
 	}
@@ -781,10 +803,11 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 	var extraIDs []uuid.UUID
 	for i := range 8 {
 		u, createErr := idSvc.CreateUser(ctx, identity.CreateUserInput{
-			Username: fmt.Sprintf("page_user_%02d", i),
-			Email:    fmt.Sprintf("page_user_%02d@example.com", i),
-			Password: "password123",
-			ActorID:  &admin.ID,
+			Username:       fmt.Sprintf("page_user_%02d", i),
+			Email:          fmt.Sprintf("page_user_%02d@example.com", i),
+			Password:       "password123",
+			ActorID:        &admin.ID,
+			ActorSessionID: adminSess,
 		})
 		if createErr != nil {
 			t.Fatalf("CreateUser(page_user_%02d): %v", i, createErr)
@@ -810,8 +833,9 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 	}
 	// Soft-delete one extra user and confirm ListUsernamesByIDs retains its username.
 	if err := idSvc.DeleteUser(ctx, identity.DeleteUserInput{
-		UserID:  extraIDs[0],
-		ActorID: &admin.ID,
+		UserID:         extraIDs[0],
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	}); err != nil {
 		t.Fatalf("DeleteUser(extra): %v", err)
 	}
@@ -826,18 +850,20 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 		t.Fatalf("prime GetUserAccess cache: %v", err)
 	}
 	rollbackSvc := identity.NewService(pool, hasher, identity.ServiceDeps{
-		Tx:    tx,
-		Roles: &accessAdapter{svc: accessSvc},
-		Audit: &failingAuditRecorder{err: errors.New("audit write failure")},
-		Log:   log,
+		Tx:       tx,
+		Roles:    &accessAdapter{svc: accessSvc},
+		Sessions: alwaysActiveSessionManager{},
+		Audit:    &failingAuditRecorder{err: errors.New("audit write failure")},
+		Log:      log,
 	})
 	newDisplay := "Should Rollback"
 	emptyRoles := []uuid.UUID{}
 	if _, err := rollbackSvc.UpdateUser(ctx, identity.UpdateUserInput{
-		UserID:      uSpecial.ID,
-		DisplayName: &newDisplay,
-		RoleIDs:     &emptyRoles,
-		ActorID:     &admin.ID,
+		UserID:         uSpecial.ID,
+		DisplayName:    &newDisplay,
+		RoleIDs:        &emptyRoles,
+		ActorID:        &admin.ID,
+		ActorSessionID: adminSess,
 	}); err == nil {
 		t.Fatal("expected rollback error from failing AuditRecorder")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != 500 || appErr.Code != apperr.CodeInternal {
@@ -863,35 +889,12 @@ func (a *authSessionAdapter) RevokeAllUserSessions(ctx context.Context, userID u
 	return a.svc.RevokeAllUserSessions(ctx, userID)
 }
 
-func (a *authSessionAdapter) ListActiveUserSessions(ctx context.Context, userID uuid.UUID) ([]identity.UserSession, error) {
-	items, err := a.svc.ListActiveUserSessions(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]identity.UserSession, 0, len(items))
-	for _, s := range items {
-		out = append(out, identity.UserSession{
-			ID:         s.ID,
-			IPAddress:  s.IPAddress,
-			UserAgent:  s.UserAgent,
-			LastUsedAt: s.LastUsedAt,
-			CreatedAt:  s.CreatedAt,
-			ExpiresAt:  s.ExpiresAt,
-		})
-	}
-	return out, nil
-}
-
 func (a *authSessionAdapter) IsSessionActive(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
 	return a.svc.IsSessionActive(ctx, userID, sessionID)
 }
 
 func (a *authSessionAdapter) LockActiveSessionForShare(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
 	return a.svc.LockActiveSessionForShare(ctx, userID, sessionID)
-}
-
-func (a *authSessionAdapter) RevokeUserSession(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	return a.svc.RevokeUserSession(ctx, userID, sessionID)
 }
 
 func (a *authSessionAdapter) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
@@ -975,38 +978,12 @@ type filesIdentityBridge struct {
 	svc *identity.Service
 }
 
-func (b *filesIdentityBridge) GetUsername(ctx context.Context, userID uuid.UUID) (string, error) {
-	u, err := b.svc.GetByID(ctx, userID)
-	if err != nil {
-		return "", err
-	}
-	return u.Username, nil
-}
-
 func (b *filesIdentityBridge) ListUsernamesByIDs(ctx context.Context, userIDs []uuid.UUID) (map[uuid.UUID]string, error) {
 	return b.svc.ListUsernamesByIDs(ctx, userIDs)
 }
 
 func (b *filesIdentityBridge) IsAvatarFileInUse(ctx context.Context, fileID uuid.UUID) (bool, error) {
 	return b.svc.IsAvatarFileInUse(ctx, fileID)
-}
-
-type identityAuditBridge struct {
-	svc *audit.Service
-}
-
-func (b *identityAuditBridge) Record(ctx context.Context, entry identity.AuditEntry) error {
-	return b.svc.Record(ctx, audit.RecordInput{
-		ActorID:       entry.ActorID,
-		ActorUsername: entry.ActorUsername,
-		Action:        entry.Action,
-		Resource:      entry.Resource,
-		ResourceID:    entry.ResourceID,
-		Status:        entry.Status,
-		IPAddress:     entry.IPAddress,
-		UserAgent:     entry.UserAgent,
-		Metadata:      entry.Metadata,
-	})
 }
 
 func makeSmallPNGBytes(t *testing.T) []byte {
@@ -1049,7 +1026,7 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 		Tx:       tx,
 		Sessions: sessAdapter,
 		Files:    filesAdapter,
-		Audit:    &identityAuditBridge{svc: auditSvc},
+		Audit:    auditSvc,
 		Log:      log,
 	})
 
@@ -1093,6 +1070,7 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 			JWT:          jwtMgr,
 			Tx:           tx,
 			Cache:        mem,
+			Audit:        auditSvc,
 			AvatarSigner: filesAdapter,
 			Log:          log,
 		},
@@ -1244,12 +1222,12 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 		t.Fatalf("Verify(2): %v", err)
 	}
 
-	sessions, err := idSvc.ListProfileSessions(ctx, user.ID, claims1.SessionID)
+	sessions, err := authSvc.ListProfileSessions(ctx, user.ID, claims1.SessionID)
 	if err != nil || len(sessions) != 2 || !sessions[0].IsCurrent {
 		t.Fatalf("ListProfileSessions = (%+v, %v), want 2 with current first", sessions, err)
 	}
 
-	if err := idSvc.RevokeProfileSession(ctx, identity.RevokeSessionInput{
+	if err := authSvc.RevokeProfileSession(ctx, auth.RevokeSessionInput{
 		UserID:           user.ID,
 		CurrentSessionID: claims1.SessionID,
 		SessionID:        claims2.SessionID,
@@ -1279,15 +1257,15 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 		DisplayName:      &hackedName,
 	})
 	assert401("UpdateProfile", err)
-	_, err = idSvc.ListProfileSessions(ctx, user.ID, claims2.SessionID)
+	_, err = authSvc.ListProfileSessions(ctx, user.ID, claims2.SessionID)
 	assert401("ListProfileSessions", err)
-	err = idSvc.RevokeProfileSession(ctx, identity.RevokeSessionInput{
+	err = authSvc.RevokeProfileSession(ctx, auth.RevokeSessionInput{
 		UserID:           user.ID,
 		CurrentSessionID: claims2.SessionID,
 		SessionID:        claims1.SessionID,
 	})
 	assert401("RevokeProfileSession(retaliation)", err)
-	_, err = idSvc.RevokeOtherProfileSessions(ctx, identity.RevokeOtherSessionsInput{
+	_, err = authSvc.RevokeOtherProfileSessions(ctx, auth.RevokeOtherSessionsInput{
 		UserID:           user.ID,
 		CurrentSessionID: claims2.SessionID,
 	})
@@ -1301,7 +1279,7 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 	assert401("ChangePassword(revoked)", err)
 
 	// Device 1 must still be active and untouched.
-	remaining, err := idSvc.ListProfileSessions(ctx, user.ID, claims1.SessionID)
+	remaining, err := authSvc.ListProfileSessions(ctx, user.ID, claims1.SessionID)
 	if err != nil || len(remaining) != 1 || remaining[0].ID != claims1.SessionID {
 		t.Fatalf("device 1 session must remain active after retaliation attempt, got (%+v, %v)", remaining, err)
 	}

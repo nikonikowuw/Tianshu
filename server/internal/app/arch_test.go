@@ -59,6 +59,9 @@ func TestArchitectureBoundaries(t *testing.T) {
 		checkEmbedAllowlist(t, relSlash, path)
 		checkModuleStoreEncapsulation(t, relSlash, fileAST)
 		checkModuleInitForbidden(t, relSlash, fileAST)
+		checkModuleFlatLayout(t, relSlash)
+		checkNoDirectPgxTxOutsidePlatform(t, relSlash, fileAST)
+		checkModuleTxOnlyInService(t, relSlash, fileAST)
 		return nil
 	})
 	if err != nil {
@@ -97,6 +100,98 @@ func checkModuleInitForbidden(t *testing.T, relPath string, fileAST *ast.File) {
 			t.Errorf("%s must not define func init() inside a business module", relPath)
 		}
 	}
+}
+
+func checkModuleFlatLayout(t *testing.T, relPath string) {
+	t.Helper()
+	if !strings.HasPrefix(relPath, "internal/modules/") {
+		return
+	}
+	parts := strings.Split(relPath, "/")
+	// Allowed layouts:
+	// - internal/modules/<domain>/<file>.go (len == 4)
+	// - internal/modules/<domain>/internal/dbgen/<file>.go (len == 6)
+	if len(parts) == 4 {
+		return
+	}
+	if len(parts) == 6 && parts[3] == "internal" && parts[4] == "dbgen" {
+		return
+	}
+	t.Errorf("%s sits in an unexpected module subpackage (only internal/dbgen is allowed inside a module)", relPath)
+}
+
+func checkNoDirectPgxTxOutsidePlatform(t *testing.T, relPath string, fileAST *ast.File) {
+	t.Helper()
+	if strings.HasPrefix(relPath, "internal/platform/database/") ||
+		(strings.HasPrefix(relPath, "internal/modules/") && strings.Contains(relPath, "/internal/dbgen/")) {
+		return
+	}
+
+	pgxAliases := make(map[string]bool)
+	for _, imp := range fileAST.Imports {
+		if strings.Trim(imp.Path.Value, `"`) != "github.com/jackc/pgx/v5" {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "." {
+				t.Errorf("%s must not dot-import github.com/jackc/pgx/v5", relPath)
+				continue
+			}
+			if imp.Name.Name != "_" {
+				pgxAliases[imp.Name.Name] = true
+			}
+		} else {
+			pgxAliases["pgx"] = true
+		}
+	}
+
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if ident, ok := node.X.(*ast.Ident); ok && pgxAliases[ident.Name] &&
+				(node.Sel.Name == "Tx" || node.Sel.Name == "TxOptions") {
+				t.Errorf("%s must not reference %s.%s directly (use database.TxManager / database.Executor)", relPath, ident.Name, node.Sel.Name)
+			}
+		case *ast.CallExpr:
+			if sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
+				case "BeginTx", "Begin", "BeginTxFunc", "BeginFunc":
+					t.Errorf("%s must not call .%s(...) directly outside internal/platform/database", relPath, sel.Sel.Name)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func checkModuleTxOnlyInService(t *testing.T, relPath string, fileAST *ast.File) {
+	t.Helper()
+	isModule := strings.HasPrefix(relPath, "internal/modules/") && !strings.Contains(relPath, "/internal/dbgen/")
+	isApp := strings.HasPrefix(relPath, "internal/app/")
+	if !isModule && !isApp {
+		return
+	}
+	fileName := filepath.Base(relPath)
+	if isModule && (fileName == "service.go" || (strings.HasPrefix(fileName, "service_") && strings.HasSuffix(fileName, ".go"))) {
+		return
+	}
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+			switch sel.Sel.Name {
+			case "WithinTx", "WithinReadTx":
+				t.Errorf("%s must not call .%s(...) outside module service*.go", relPath, sel.Sel.Name)
+			case "withinTx", "runInTx":
+				if isModule {
+					t.Errorf("%s must not call .%s(...) outside service*.go", relPath, sel.Sel.Name)
+				}
+			}
+		}
+		return true
+	})
 }
 
 func checkEmbedAllowlist(t *testing.T, relPath, fullPath string) {
@@ -180,14 +275,23 @@ func verifyImportRule(t *testing.T, relPath, imp string) {
 	case strings.HasPrefix(relPath, "internal/shared/"):
 		if strings.HasPrefix(imp, modulePrefix+"internal/platform/") ||
 			strings.HasPrefix(imp, modulePrefix+"internal/modules/") ||
-			imp == modulePrefix+"internal/app" {
-			t.Errorf("shared package %s must remain a leaf, got %q", relPath, imp)
+			imp == modulePrefix+"internal/app" ||
+			imp == modulePrefix+"internal/webui" ||
+			imp == "github.com/gin-gonic/gin" ||
+			imp == "github.com/jackc/pgx/v5" ||
+			strings.HasPrefix(imp, "github.com/jackc/pgx/v5/") {
+			t.Errorf("shared package %s must remain a framework-free leaf, got %q", relPath, imp)
 		}
 	case strings.HasPrefix(relPath, "internal/platform/"):
-		if strings.HasPrefix(imp, modulePrefix+"internal/modules/") || imp == modulePrefix+"internal/app" {
-			t.Errorf("platform package %s must not import modules or app, got %q", relPath, imp)
+		if strings.HasPrefix(imp, modulePrefix+"internal/modules/") ||
+			imp == modulePrefix+"internal/app" ||
+			imp == modulePrefix+"internal/webui" {
+			t.Errorf("platform package %s must not import modules, app, or webui, got %q", relPath, imp)
 		}
 	case strings.HasPrefix(relPath, "internal/modules/"):
+		if imp == modulePrefix+"internal/app" || imp == modulePrefix+"internal/webui" {
+			t.Errorf("module file %s must not import app or webui, got %q", relPath, imp)
+		}
 		curDomain := strings.Split(relPath, "/")[2]
 		if rest, ok := strings.CutPrefix(imp, modulePrefix+"internal/modules/"); ok {
 			targetDomain := strings.Split(rest, "/")[0]
@@ -200,11 +304,22 @@ func verifyImportRule(t *testing.T, relPath, imp string) {
 		if imp == dbgenPkg && relPath != storePath && !strings.HasPrefix(relPath, "internal/modules/"+curDomain+"/internal/dbgen/") {
 			t.Errorf("module file %s must not import %s directly (encapsulate SQL behind %s)", relPath, dbgenPkg, storePath)
 		}
+		fileName := filepath.Base(relPath)
+		if imp == "github.com/gin-gonic/gin" && !isModuleHTTPFile(fileName) {
+			t.Errorf("module non-HTTP file %s must not import %q (keep HTTP concerns in handler/router/request/middleware)", relPath, imp)
+		}
 	case strings.HasPrefix(relPath, "cmd/server/"):
-		if strings.HasPrefix(imp, modulePrefix+"internal/modules/") {
+		if strings.HasPrefix(imp, modulePrefix+"internal/modules/") || imp == modulePrefix+"internal/webui" {
 			t.Errorf("cmd/server (%s) must wire via internal/app, not import %q", relPath, imp)
 		}
 	}
+}
+
+func isModuleHTTPFile(fileName string) bool {
+	return fileName == "handler.go" ||
+		fileName == "router.go" ||
+		fileName == "request.go" ||
+		fileName == "middleware.go"
 }
 
 func TestAppAPINotFoundReturnsJSON(t *testing.T) {

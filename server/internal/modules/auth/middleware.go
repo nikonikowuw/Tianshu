@@ -36,8 +36,32 @@ func RequireAuth(jwtMgr *security.JWTManager) gin.HandlerFunc {
 		ctx := authctx.WithIdentity(c.Request.Context(), authctx.Identity{
 			UserID:    claims.UserID,
 			SessionID: claims.SessionID,
+			Username:  claims.Username,
 		})
 		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}
+}
+
+// RequireActiveCaller rejects requests whose authenticated user or session is missing, disabled, or revoked.
+func RequireActiveCaller(svc *Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		identity, ok := authctx.IdentityFromContext(c.Request.Context())
+		if !ok {
+			_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+			c.Abort()
+			return
+		}
+		if svc == nil {
+			_ = c.Error(apperr.Internal(errors.New("auth middleware: service not configured")))
+			c.Abort()
+			return
+		}
+		if err := svc.EnsureActiveCaller(c.Request.Context(), identity.UserID, identity.SessionID); err != nil {
+			_ = c.Error(err)
+			c.Abort()
+			return
+		}
 		c.Next()
 	}
 }

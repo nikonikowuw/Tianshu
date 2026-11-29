@@ -205,10 +205,10 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Cannot delete directory while it still has children.
-	assertAppErrCode(t, svc.DeleteMenu(t.Context(), dir.ID, nil, RequestMeta{}), ErrCodeMenuHasChildren)
+	assertAppErrCode(t, svc.DeleteMenu(t.Context(), DeleteMenuInput{MenuID: dir.ID}), ErrCodeMenuHasChildren)
 
 	// Cannot delete system menu.
-	assertAppErrCode(t, svc.DeleteMenu(t.Context(), tree[0].ID, nil, RequestMeta{}), ErrCodeMenuSystemImmutable)
+	assertAppErrCode(t, svc.DeleteMenu(t.Context(), DeleteMenuInput{MenuID: tree[0].ID}), ErrCodeMenuSystemImmutable)
 
 	// Cannot reparent dir under its own child (cycle).
 	_, err = svc.UpdateMenu(t.Context(), UpdateMenuInput{

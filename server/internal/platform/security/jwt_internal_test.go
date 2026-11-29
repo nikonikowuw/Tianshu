@@ -20,9 +20,9 @@ func TestJWTManagerClockSkewExpiryAndClaimsValidation(t *testing.T) {
 
 	userID := uuid.Must(uuid.NewV7())
 	sessionID := uuid.Must(uuid.NewV7())
-	token, exp, err := mgr.Sign(userID, sessionID)
+	token, exp, err := mgr.SignWithUsername(userID, sessionID, "tester")
 	if err != nil {
-		t.Fatalf("Sign() error = %v", err)
+		t.Fatalf("SignWithUsername() error = %v", err)
 	}
 	if !exp.Equal(now.Add(15 * time.Minute)) {
 		t.Fatalf("default TTL exp = %v, want %v", exp, now.Add(15*time.Minute))

@@ -19,8 +19,10 @@ import (
 
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
+	"tianshu/internal/platform/database"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 )
 
 const (
@@ -139,7 +141,7 @@ func (l *accountRateLimiter) allow(key string, now time.Time) (bool, int) {
 type refreshOutcome struct {
 	result       RefreshResult
 	authErr      error
-	pendingAudit *AuditEntry
+	pendingAudit *auditlog.Entry
 }
 
 // Service implements authentication, session lifecycle, token rotation, replay detection, and soft cooldown.
@@ -152,7 +154,7 @@ type Service struct {
 	jwt            *security.JWTManager
 	tx             TxRunner
 	cache          cache.Cache
-	audit          AuditRecorder
+	audit          auditlog.Recorder
 	avatarSigner   AvatarURLSigner
 	log            *slog.Logger
 	now            func() time.Time
@@ -163,6 +165,9 @@ type Service struct {
 
 // NewService creates a PostgreSQL-backed auth Service.
 func NewService(cfg config.AuthConfig, pool *pgxpool.Pool, deps ServiceDeps) *Service {
+	if deps.Tx == nil && pool != nil {
+		deps.Tx = database.NewTxManager(pool)
+	}
 	return newServiceWithStore(cfg, newStore(pool), deps)
 }
 
@@ -207,19 +212,33 @@ func (s *Service) loginRateLimit() int {
 	return s.cfg.LoginRateLimit
 }
 
+func (s *Service) refreshRateLimit() int {
+	if s.cfg.RefreshRateLimit < 1 {
+		return 30
+	}
+	return s.cfg.RefreshRateLimit
+}
+
+func (s *Service) logoutRateLimit() int {
+	if s.cfg.LogoutRateLimit < 1 {
+		return 30
+	}
+	return s.cfg.LogoutRateLimit
+}
+
 func validateLoginInput(identifier, password string) []apperr.FieldError {
 	var fields []apperr.FieldError
 	switch {
 	case identifier == "":
-		fields = append(fields, apperr.FieldError{Field: "identifier", Message: "VALIDATION_REQUIRED"})
+		fields = append(fields, apperr.FieldError{Field: "identifier", Message: apperr.FieldRequired})
 	case utf8.RuneCountInString(identifier) > maxIdentifierRunes:
-		fields = append(fields, apperr.FieldError{Field: "identifier", Message: "VALIDATION_DEFAULT"})
+		fields = append(fields, apperr.FieldError{Field: "identifier", Message: apperr.FieldDefault})
 	}
 	switch {
 	case password == "":
-		fields = append(fields, apperr.FieldError{Field: "password", Message: "VALIDATION_REQUIRED"})
+		fields = append(fields, apperr.FieldError{Field: "password", Message: apperr.FieldRequired})
 	case utf8.RuneCountInString(password) > security.MaxPasswordLength:
-		fields = append(fields, apperr.FieldError{Field: "password", Message: "VALIDATION_DEFAULT"})
+		fields = append(fields, apperr.FieldError{Field: "password", Message: apperr.FieldDefault})
 	}
 	return fields
 }
@@ -313,7 +332,7 @@ func (s *Service) finalizeLogin(
 	}
 	refreshHash := security.HashTokenSHA256(rawRefresh)
 
-	accessToken, expiresAt, err := s.jwt.Sign(creds.User.ID, sessionID)
+	accessToken, expiresAt, err := s.jwt.SignWithUsername(creds.User.ID, sessionID, creds.User.Username)
 	if err != nil {
 		return LoginResult{}, apperr.Internal(fmt.Errorf("sign access token: %w", err))
 	}
@@ -342,7 +361,7 @@ func (s *Service) finalizeLogin(
 		}
 		if s.audit != nil {
 			userID := creds.User.ID
-			if auditErr := s.audit.Record(txCtx, AuditEntry{
+			if auditErr := s.audit.Record(txCtx, auditlog.Entry{
 				ActorID:       &userID,
 				ActorUsername: creds.User.Username,
 				Action:        "auth.login",
@@ -404,7 +423,7 @@ func (s *Service) recordLoginFailureAudit(
 		idCopy := *actorID
 		actorPtr = &idCopy
 	}
-	s.recordAuditBestEffort(ctx, AuditEntry{
+	s.recordAuditBestEffort(ctx, auditlog.Entry{
 		ActorID:       actorPtr,
 		ActorUsername: actorUsername,
 		Action:        "auth.login",
@@ -516,7 +535,7 @@ func (s *Service) rotateActiveSession(
 		return refreshOutcome{}, apperr.Internal(fmt.Errorf("rotate session refresh token: %w", err))
 	}
 
-	accessToken, accessExp, err := s.jwt.Sign(user.ID, sess.ID)
+	accessToken, accessExp, err := s.jwt.SignWithUsername(user.ID, sess.ID, user.Username)
 	if err != nil {
 		return refreshOutcome{}, apperr.Internal(fmt.Errorf("sign refreshed access token: %w", err))
 	}
@@ -564,7 +583,7 @@ func (s *Service) handleHistoricalToken(
 		)
 		return refreshOutcome{
 			authErr: refreshReusedError(),
-			pendingAudit: &AuditEntry{
+			pendingAudit: &auditlog.Entry{
 				ActorID:    &userID,
 				Action:     "auth.refresh_replay",
 				Resource:   "session",
@@ -591,7 +610,7 @@ func (s *Service) handleHistoricalToken(
 		return outcome, err
 	}
 
-	accessToken, accessExp, err := s.jwt.Sign(user.ID, sess.ID)
+	accessToken, accessExp, err := s.jwt.SignWithUsername(user.ID, sess.ID, user.Username)
 	if err != nil {
 		return refreshOutcome{}, apperr.Internal(fmt.Errorf("sign grace-window access token: %w", err))
 	}
@@ -627,7 +646,7 @@ func (s *Service) verifySessionUserActive(
 		userID := user.ID
 		return User{}, refreshOutcome{
 			authErr: accountDisabledError(),
-			pendingAudit: &AuditEntry{
+			pendingAudit: &auditlog.Entry{
 				ActorID:       &userID,
 				ActorUsername: user.Username,
 				Action:        "auth.refresh",
@@ -718,7 +737,7 @@ func (s *Service) Logout(ctx context.Context, input LogoutInput) error {
 			actorPtr = &idCopy
 			actorUsername = s.lookupUsernameBestEffort(ctx, actorID)
 		}
-		s.recordAuditBestEffort(ctx, AuditEntry{
+		s.recordAuditBestEffort(ctx, auditlog.Entry{
 			ActorID:       actorPtr,
 			ActorUsername: actorUsername,
 			Action:        "auth.logout",
@@ -744,7 +763,7 @@ func (s *Service) lookupUsernameBestEffort(ctx context.Context, userID uuid.UUID
 	return u.Username
 }
 
-func (s *Service) recordAuditBestEffort(ctx context.Context, entry AuditEntry) {
+func (s *Service) recordAuditBestEffort(ctx context.Context, entry auditlog.Entry) {
 	if s.audit == nil {
 		return
 	}
@@ -771,7 +790,7 @@ func (s *Service) Me(ctx context.Context, userID, sessionID uuid.UUID) (MeResult
 		if appErr, ok := apperr.As(err); ok && appErr.Status == http.StatusNotFound {
 			return MeResult{}, apperr.Unauthorized(apperr.CodeUnauthorized)
 		}
-		return MeResult{}, err
+		return MeResult{}, wrapAppErr(err)
 	}
 	if user.Status == userStatusDisabled {
 		return MeResult{}, accountDisabledError()
@@ -779,7 +798,7 @@ func (s *Service) Me(ctx context.Context, userID, sessionID uuid.UUID) (MeResult
 
 	ua, err := s.access.GetUserAccess(ctx, userID)
 	if err != nil {
-		return MeResult{}, err
+		return MeResult{}, wrapAppErr(err)
 	}
 
 	user.AvatarURL = s.resolveAvatarURL(ctx, user.AvatarFileID)
@@ -791,16 +810,30 @@ func (s *Service) Me(ctx context.Context, userID, sessionID uuid.UUID) (MeResult
 	}, nil
 }
 
+// wrapAppErr ensures cross-module dependency failures always cross auth.Service boundaries as *apperr.Error.
+func wrapAppErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if appErr, ok := apperr.As(err); ok {
+		return appErr
+	}
+	return apperr.Internal(err)
+}
+
 // RevokeAllUserSessions revokes every active session of userID and participates in the caller's tx via ctx.
 func (s *Service) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error {
+	if err := acquireUserSessionLock(ctx, userID); err != nil {
+		return err
+	}
 	if err := s.store.RevokeAllUserSessions(ctx, userID); err != nil {
 		return apperr.Internal(fmt.Errorf("revoke all user sessions for %s: %w", userID, err))
 	}
 	return nil
 }
 
-// ListActiveUserSessions returns non-revoked, non-expired sessions owned by userID.
-func (s *Service) ListActiveUserSessions(ctx context.Context, userID uuid.UUID) ([]ActiveSession, error) {
+// listActiveUserSessions returns non-revoked, non-expired sessions owned by userID.
+func (s *Service) listActiveUserSessions(ctx context.Context, userID uuid.UUID) ([]ActiveSession, error) {
 	items, err := s.store.ListActiveUserSessions(ctx, userID)
 	if err != nil {
 		return nil, apperr.Internal(fmt.Errorf("list active user sessions for %s: %w", userID, err))
@@ -828,6 +861,17 @@ func (s *Service) LockActiveSessionForShare(ctx context.Context, userID, session
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return false, nil
 	}
+	if err := acquireUserSessionLock(ctx, userID); err != nil {
+		return false, err
+	}
+	return s.lockActiveSessionForShareUnlocked(ctx, userID, sessionID)
+}
+
+// lockActiveSessionForShareUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
+func (s *Service) lockActiveSessionForShareUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+	if userID == uuid.Nil || sessionID == uuid.Nil {
+		return false, nil
+	}
 	active, err := s.store.LockActiveUserSessionForShare(ctx, userID, sessionID)
 	if err != nil {
 		return false, apperr.Internal(fmt.Errorf("lock active session %s for %s: %w", sessionID, userID, err))
@@ -835,8 +879,16 @@ func (s *Service) LockActiveSessionForShare(ctx context.Context, userID, session
 	return active, nil
 }
 
-// RevokeUserSession revokes a single active session owned by userID and reports whether a row was revoked.
-func (s *Service) RevokeUserSession(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+// revokeUserSession revokes a single active session owned by userID and reports whether a row was revoked.
+func (s *Service) revokeUserSession(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
+	if err := acquireUserSessionLock(ctx, userID); err != nil {
+		return false, err
+	}
+	return s.revokeUserSessionUnlocked(ctx, userID, sessionID)
+}
+
+// revokeUserSessionUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
+func (s *Service) revokeUserSessionUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
 	revoked, err := s.store.RevokeUserSessionByID(ctx, userID, sessionID)
 	if err != nil {
 		return false, apperr.Internal(fmt.Errorf("revoke session %s for %s: %w", sessionID, userID, err))
@@ -846,6 +898,14 @@ func (s *Service) RevokeUserSession(ctx context.Context, userID, sessionID uuid.
 
 // RevokeOtherUserSessions revokes all active sessions owned by userID except keepSessionID.
 func (s *Service) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
+	if err := acquireUserSessionLock(ctx, userID); err != nil {
+		return 0, err
+	}
+	return s.revokeOtherUserSessionsUnlocked(ctx, userID, keepSessionID)
+}
+
+// revokeOtherUserSessionsUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
+func (s *Service) revokeOtherUserSessionsUnlocked(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
 	revoked, err := s.store.RevokeOtherUserSessions(ctx, userID, keepSessionID)
 	if err != nil {
 		return 0, apperr.Internal(fmt.Errorf("revoke other sessions for %s: %w", userID, err))
@@ -1046,7 +1106,7 @@ func canonicalFailKeys(ip, identifier string, user User) []string {
 
 func (s *Service) withinTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	if s.tx == nil {
-		return fn(ctx)
+		return apperr.Internal(errors.New("auth service: tx runner not configured"))
 	}
 	err := s.tx.WithinTx(ctx, fn)
 	if err != nil {

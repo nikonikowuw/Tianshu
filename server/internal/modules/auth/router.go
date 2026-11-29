@@ -22,7 +22,7 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 	g.POST("/refresh",
 		sameOrigin,
 		httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
-			Limit:  30,
+			Limit:  h.service.refreshRateLimit(),
 			Window: time.Minute,
 		}),
 		h.refresh,
@@ -30,14 +30,19 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 	g.POST("/logout",
 		sameOrigin,
 		httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
-			Limit:  30,
+			Limit:  h.service.logoutRateLimit(),
 			Window: time.Minute,
 		}),
 		h.logout,
 	)
 }
 
-// RegisterRoutes mounts authenticated auth endpoints under an already-authenticated group.
+// RegisterRoutes mounts authenticated auth and session endpoints under an already-authenticated group.
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup) {
 	rg.GET("/auth/me", h.me)
+
+	sessions := rg.Group("/profile/sessions")
+	sessions.GET("", h.listProfileSessions)
+	sessions.DELETE("", h.revokeOtherProfileSessions)
+	sessions.DELETE("/:id", h.revokeProfileSession)
 }

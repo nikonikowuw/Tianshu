@@ -81,20 +81,20 @@ func (h *Handler) handleMultipartUpload(c *gin.Context, maxBytes int64, isAvatar
 	defer func() { _ = src.Close() }()
 
 	var (
-		uploaderID *uuid.UUID
-		sessionID  uuid.UUID
+		uploaderID       *uuid.UUID
+		uploaderUsername string
 	)
 	if id, ok := authctx.IdentityFromContext(c.Request.Context()); ok {
 		uid := id.UserID
 		uploaderID = &uid
-		sessionID = id.SessionID
+		uploaderUsername = id.Username
 	}
 
 	input := UploadInput{
-		Filename:   fh.Filename,
-		Reader:     src,
-		UploaderID: uploaderID,
-		SessionID:  sessionID,
+		Filename:         fh.Filename,
+		Reader:           src,
+		UploaderID:       uploaderID,
+		UploaderUsername: uploaderUsername,
 		Meta: RequestMeta{
 			IPAddress: c.ClientIP(),
 			UserAgent: c.Request.UserAgent(),
@@ -218,15 +218,20 @@ func (h *Handler) deleteFile(c *gin.Context) {
 		return
 	}
 
-	var actorID *uuid.UUID
+	var (
+		actorID       *uuid.UUID
+		actorUsername string
+	)
 	if identity, ok := authctx.IdentityFromContext(c.Request.Context()); ok {
 		uid := identity.UserID
 		actorID = &uid
+		actorUsername = identity.Username
 	}
 
 	err = h.svc.Delete(c.Request.Context(), DeleteInput{
-		FileID:  id,
-		ActorID: actorID,
+		FileID:        id,
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
 		Meta: RequestMeta{
 			IPAddress: c.ClientIP(),
 			UserAgent: c.Request.UserAgent(),
@@ -328,7 +333,7 @@ func parseUUIDParam(raw string) (uuid.UUID, error) {
 	if err != nil || id == uuid.Nil {
 		return uuid.Nil, apperr.Validation([]apperr.FieldError{{
 			Field:   "id",
-			Message: "VALIDATION_UUID",
+			Message: apperr.FieldUUID,
 		}})
 	}
 	return id, nil

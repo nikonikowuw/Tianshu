@@ -14,7 +14,7 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 	g.GET("/status", h.status)
 	g.POST("/init",
 		httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
-			Limit:  5,
+			Limit:  h.initRateLimit,
 			Window: time.Minute,
 		}),
 		h.init,

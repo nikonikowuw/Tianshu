@@ -296,7 +296,7 @@
 
 ## 14. Profile & Sessions 端点契约
 
-以下端点挂载于 `/api/v1/profile`（`identity` 模块），仅要求已登录（Bearer JWT），不要求额外管理员权限码；同时 `POST /api/v1/auth/login` 与 `GET /api/v1/auth/me` 中的 `user` 对象新增兼容字段 `avatarFileId`（UUID 或 `null`）与 `avatarUrl`（短时签名路径或 `null`）。
+以下端点挂载于 `/api/v1/profile`（资料/头像/改密归属 `identity` 模块，`/profile/sessions*` 活跃会话管理归属 `auth` 模块），仅要求已登录（Bearer JWT），不要求额外管理员权限码；同时 `POST /api/v1/auth/login` 与 `GET /api/v1/auth/me` 中的 `user` 对象新增兼容字段 `avatarFileId`（UUID 或 `null`）与 `avatarUrl`（短时签名路径或 `null`）。
 
 `GET /api/v1/auth/me` 除 Bearer JWT 验签外，还要求令牌 `sid` 对应的会话仍处于未吊销且未过期状态；会话失效返回 `401 AUTH_UNAUTHORIZED`，用于前端“被踢下线后不再恢复登录态”。
 

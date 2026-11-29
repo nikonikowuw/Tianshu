@@ -2,6 +2,8 @@ package setup
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -9,6 +11,7 @@ import (
 	"tianshu/internal/platform/config"
 	"tianshu/internal/platform/database"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
 )
 
 // setupAdvisoryLockKey is a fixed application-scoped PostgreSQL advisory lock ID
@@ -22,34 +25,32 @@ type Service struct {
 	identity IdentityManager
 	roles    RoleAssigner
 	tx       TxRunner
-	audit    AuditRecorder
+	audit    auditlog.Recorder
 	log      *slog.Logger
 
 	mu sync.Mutex
 }
 
 // NewService creates a setup Service.
-func NewService(
-	identity IdentityManager,
-	roles RoleAssigner,
-	tx TxRunner,
-	audit AuditRecorder,
-	log *slog.Logger,
-) *Service {
+func NewService(deps ServiceDeps) *Service {
+	log := deps.Log
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Service{
-		identity: identity,
-		roles:    roles,
-		tx:       tx,
-		audit:    audit,
+		identity: deps.Identity,
+		roles:    deps.Roles,
+		tx:       deps.Tx,
+		audit:    deps.Audit,
 		log:      log,
 	}
 }
 
 // Status reports whether the system has completed initial administrator setup.
 func (s *Service) Status(ctx context.Context) (Status, error) {
+	if s.identity == nil {
+		return Status{}, apperr.Internal(errors.New("setup service: identity manager not configured"))
+	}
 	count, err := s.identity.CountUsers(ctx)
 	if err != nil {
 		return Status{}, err
@@ -89,6 +90,13 @@ func (s *Service) BootstrapFromEnv(ctx context.Context, cfg config.BootstrapConf
 
 // Init atomically creates the first super administrator when no active users exist.
 func (s *Service) Init(ctx context.Context, input InitInput) (CreatedAdmin, error) {
+	if s.identity == nil {
+		return CreatedAdmin{}, apperr.Internal(errors.New("setup service: identity manager not configured"))
+	}
+	if s.roles == nil {
+		return CreatedAdmin{}, apperr.Internal(errors.New("setup service: role assigner not configured"))
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -127,7 +135,7 @@ func (s *Service) Init(ctx context.Context, input InitInput) (CreatedAdmin, erro
 
 		if s.audit != nil {
 			adminID := admin.ID
-			if err := s.audit.Record(txCtx, AuditEntry{
+			if err := s.audit.Record(txCtx, auditlog.Entry{
 				ActorID:       &adminID,
 				ActorUsername: admin.Username,
 				Action:        "setup.init",
@@ -141,7 +149,7 @@ func (s *Service) Init(ctx context.Context, input InitInput) (CreatedAdmin, erro
 					"username": admin.Username,
 				},
 			}); err != nil {
-				return err
+				return apperr.Internal(fmt.Errorf("record audit setup.init: %w", err))
 			}
 		}
 
@@ -154,7 +162,7 @@ func (s *Service) Init(ctx context.Context, input InitInput) (CreatedAdmin, erro
 			if appErr, ok := apperr.As(err); ok && appErr.Code != "" {
 				reason = appErr.Code
 			}
-			s.recordBestEffort(ctx, AuditEntry{
+			s.recordBestEffort(ctx, auditlog.Entry{
 				ActorUsername: strings.ToLower(strings.TrimSpace(input.Username)),
 				Action:        "setup.init",
 				Resource:      "system",
@@ -177,7 +185,7 @@ func (s *Service) Init(ctx context.Context, input InitInput) (CreatedAdmin, erro
 	return created, nil
 }
 
-func (s *Service) recordBestEffort(ctx context.Context, entry AuditEntry) {
+func (s *Service) recordBestEffort(ctx context.Context, entry auditlog.Entry) {
 	if s.audit == nil {
 		return
 	}
@@ -188,7 +196,13 @@ func (s *Service) recordBestEffort(ctx context.Context, entry AuditEntry) {
 
 func (s *Service) withinTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	if s.tx == nil {
-		return fn(ctx)
+		return apperr.Internal(errors.New("setup service: tx runner not configured"))
 	}
-	return s.tx.WithinTx(ctx, fn)
+	err := s.tx.WithinTx(ctx, fn)
+	if err != nil {
+		if _, ok := apperr.As(err); !ok {
+			return apperr.Internal(err)
+		}
+	}
+	return err
 }

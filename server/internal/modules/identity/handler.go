@@ -10,17 +10,28 @@ import (
 	"tianshu/internal/shared/apperr"
 )
 
+// HandlerOptions configures optional identity HTTP transport behavior.
+type HandlerOptions struct {
+	PasswordChangeRateLimit int
+}
+
 // Handler exposes HTTP endpoints for user management and self-service profile settings.
 type Handler struct {
-	service *Service
-	i18n    *i18n.Bundle
+	service                 *Service
+	i18n                    *i18n.Bundle
+	passwordChangeRateLimit int
 }
 
 // NewHandler creates an identity Handler backed by service and i18n bundle.
-func NewHandler(service *Service, bundle *i18n.Bundle) *Handler {
+func NewHandler(service *Service, bundle *i18n.Bundle, opts ...HandlerOptions) *Handler {
+	limit := passwordChangeRateLimitPerMinute
+	if len(opts) > 0 && opts[0].PasswordChangeRateLimit > 0 {
+		limit = opts[0].PasswordChangeRateLimit
+	}
 	return &Handler{
-		service: service,
-		i18n:    bundle,
+		service:                 service,
+		i18n:                    bundle,
+		passwordChangeRateLimit: limit,
 	}
 }
 
@@ -256,68 +267,4 @@ func (h *Handler) changePassword(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, changePasswordResponse(res))
-}
-
-func (h *Handler) listProfileSessions(c *gin.Context) {
-	identity, _, ok := extractAuthIdentityAndMeta(c)
-	if !ok {
-		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
-		return
-	}
-
-	sessions, err := h.service.ListProfileSessions(c.Request.Context(), identity.UserID, identity.SessionID)
-	if err != nil {
-		_ = c.Error(err)
-		return
-	}
-
-	c.JSON(http.StatusOK, toSessionsListResponse(sessions))
-}
-
-func (h *Handler) revokeProfileSession(c *gin.Context) {
-	identity, meta, ok := extractAuthIdentityAndMeta(c)
-	if !ok {
-		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
-		return
-	}
-
-	sessionID, err := parseIDParam(c)
-	if err != nil {
-		_ = c.Error(err)
-		return
-	}
-
-	if err := h.service.RevokeProfileSession(c.Request.Context(), RevokeSessionInput{
-		UserID:           identity.UserID,
-		CurrentSessionID: identity.SessionID,
-		SessionID:        sessionID,
-		Meta:             meta,
-	}); err != nil {
-		_ = c.Error(err)
-		return
-	}
-
-	c.Status(http.StatusNoContent)
-}
-
-func (h *Handler) revokeOtherProfileSessions(c *gin.Context) {
-	identity, meta, ok := extractAuthIdentityAndMeta(c)
-	if !ok {
-		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
-		return
-	}
-
-	count, err := h.service.RevokeOtherProfileSessions(c.Request.Context(), RevokeOtherSessionsInput{
-		UserID:           identity.UserID,
-		CurrentSessionID: identity.SessionID,
-		Meta:             meta,
-	})
-	if err != nil {
-		_ = c.Error(err)
-		return
-	}
-
-	c.JSON(http.StatusOK, revokeOtherSessionsResponse{
-		RevokedSessions: count,
-	})
 }

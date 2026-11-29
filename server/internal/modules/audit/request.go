@@ -1,7 +1,6 @@
 package audit
 
 import (
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +10,7 @@ import (
 
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/pagination"
+	"tianshu/internal/shared/query"
 )
 
 const (
@@ -25,19 +25,12 @@ const (
 func bindListAuditLogsRequest(c *gin.Context) (ListFilter, error) {
 	var fieldErrs []apperr.FieldError
 
-	page, pageParseOK := parseOptionalInt(c.Query("page"), pagination.DefaultPage)
-	if !pageParseOK {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "page", Message: ErrCodeInvalidNumber})
-	} else if page < pagination.DefaultPage {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "page", Message: ErrCodeInvalidPage})
-	}
-
-	pageSize, pageSizeParseOK := parseOptionalInt(c.Query("pageSize"), pagination.DefaultPageSize)
-	if !pageSizeParseOK {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "pageSize", Message: ErrCodeInvalidNumber})
-	} else if pageSize < pagination.MinPageSize || pageSize > pagination.MaxPageSize {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "pageSize", Message: ErrCodeInvalidPageSize})
-	}
+	page, pageSize, pageErrs := query.ParsePagination(c.Query("page"), c.Query("pageSize"), query.PaginationCodes{
+		InvalidNumber:   ErrCodeInvalidNumber,
+		InvalidPage:     ErrCodeInvalidPage,
+		InvalidPageSize: ErrCodeInvalidPageSize,
+	})
+	fieldErrs = append(fieldErrs, pageErrs...)
 
 	var actorUUID *uuid.UUID
 	if trimmedID := strings.TrimSpace(c.Query("actorId")); trimmedID != "" {
@@ -45,14 +38,14 @@ func bindListAuditLogsRequest(c *gin.Context) (ListFilter, error) {
 		if err != nil || parsed == uuid.Nil {
 			fieldErrs = append(fieldErrs, apperr.FieldError{
 				Field:   "actorId",
-				Message: "VALIDATION_UUID",
+				Message: apperr.FieldUUID,
 			})
 		} else {
 			actorUUID = &parsed
 		}
 	}
 
-	rawActions, actionRawOK := splitMultiValuesWithGuard(c.QueryArray("action"))
+	rawActions, actionRawOK := query.SplitMultiValuesWithGuard(c.QueryArray("action"), maxMultiFilterRawItems)
 	if !actionRawOK {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "action",
@@ -60,7 +53,7 @@ func bindListAuditLogsRequest(c *gin.Context) (ListFilter, error) {
 		})
 	}
 
-	rawResources, resourceRawOK := splitMultiValuesWithGuard(c.QueryArray("resource"))
+	rawResources, resourceRawOK := query.SplitMultiValuesWithGuard(c.QueryArray("resource"), maxMultiFilterRawItems)
 	if !resourceRawOK {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "resource",
@@ -68,7 +61,7 @@ func bindListAuditLogsRequest(c *gin.Context) (ListFilter, error) {
 		})
 	}
 
-	rawStatuses, statusRawOK := splitMultiValuesWithGuard(c.QueryArray("status"))
+	rawStatuses, statusRawOK := query.SplitMultiValuesWithGuard(c.QueryArray("status"), maxMultiFilterRawItems)
 	if !statusRawOK {
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "status",
@@ -119,15 +112,15 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 	out.Pagination = pagination.Normalize(filter.Pagination.Page, filter.Pagination.PageSize)
 
 	out.Q = strings.TrimSpace(filter.Q)
-	if !isValidFilterText(out.Q) {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "q", Message: "VALIDATION_DEFAULT"})
+	if !query.IsValidText(out.Q) {
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "q", Message: apperr.FieldDefault})
 	} else if utf8.RuneCountInString(out.Q) > maxSearchQueryLen {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "q", Message: ErrCodeQueryTooLong})
 	}
 
 	out.Actor = strings.TrimSpace(filter.Actor)
-	if !isValidFilterText(out.Actor) {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "actor", Message: "VALIDATION_DEFAULT"})
+	if !query.IsValidText(out.Actor) {
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "actor", Message: apperr.FieldDefault})
 	} else if utf8.RuneCountInString(out.Actor) > maxActorQueryLen {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "actor", Message: ErrCodeActorTooLong})
 	}
@@ -136,7 +129,7 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 		if *out.ActorID == uuid.Nil {
 			fieldErrs = append(fieldErrs, apperr.FieldError{
 				Field:   "actorId",
-				Message: "VALIDATION_UUID",
+				Message: apperr.FieldUUID,
 			})
 		} else {
 			copied := *out.ActorID
@@ -206,7 +199,7 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 	default:
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "sort",
-			Message: "VALIDATION_ONE_OF",
+			Message: apperr.FieldOneOf,
 		})
 	}
 
@@ -220,43 +213,11 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 	default:
 		fieldErrs = append(fieldErrs, apperr.FieldError{
 			Field:   "order",
-			Message: "VALIDATION_ONE_OF",
+			Message: apperr.FieldOneOf,
 		})
 	}
 
 	return out, fieldErrs
-}
-
-func isValidFilterText(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
-}
-
-func parseOptionalInt(raw string, fallback int) (int, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fallback, true
-	}
-	v, err := strconv.Atoi(trimmed)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
-}
-
-func splitMultiValuesWithGuard(raw []string) ([]string, bool) {
-	if len(raw) == 0 {
-		return nil, true
-	}
-	out := make([]string, 0, len(raw))
-	for _, part := range raw {
-		for item := range strings.SplitSeq(part, ",") {
-			if len(out) >= maxMultiFilterRawItems {
-				return nil, false
-			}
-			out = append(out, item)
-		}
-	}
-	return out, true
 }
 
 func cleanAndValidateTokens(raw []string, maxItemRunes, maxItems int) ([]string, bool) {
@@ -270,7 +231,7 @@ func cleanAndValidateTokens(raw []string, maxItemRunes, maxItems int) ([]string,
 		if trimmed == "" {
 			continue
 		}
-		if !isValidFilterText(trimmed) || utf8.RuneCountInString(trimmed) > maxItemRunes {
+		if !query.IsValidText(trimmed) || utf8.RuneCountInString(trimmed) > maxItemRunes {
 			return nil, false
 		}
 		if _, exists := seen[trimmed]; exists {

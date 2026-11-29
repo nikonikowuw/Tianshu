@@ -17,6 +17,8 @@ import (
 
 	"tianshu/internal/platform/storage"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
+	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/pagination"
 )
 
@@ -286,10 +288,6 @@ type fakeActors struct {
 	names map[uuid.UUID]string
 }
 
-func (a fakeActors) GetUsername(_ context.Context, id uuid.UUID) (string, error) {
-	return a.names[id], nil
-}
-
 func (a fakeActors) ListUsernamesByIDs(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
 	out := make(map[uuid.UUID]string, len(ids))
 	for _, id := range ids {
@@ -308,20 +306,12 @@ func (r fakeAvatarRefs) IsAvatarFileInUse(_ context.Context, id uuid.UUID) (bool
 	return r.inUse[id], nil
 }
 
-type fakeAvatarCaller struct {
-	err error
-}
-
-func (c fakeAvatarCaller) EnsureActiveAvatarCaller(_ context.Context, _, _ uuid.UUID) error {
-	return c.err
-}
-
 type fakeAudit struct {
-	entries []AuditEntry
+	entries []auditlog.Entry
 	fail    error
 }
 
-func (a *fakeAudit) Record(_ context.Context, entry AuditEntry) error {
+func (a *fakeAudit) Record(_ context.Context, entry auditlog.Entry) error {
 	if a.fail != nil {
 		return a.fail
 	}
@@ -822,7 +812,9 @@ func TestServiceListFilterValidationAndWeakSigner(t *testing.T) {
 	st := newFakeFileStore()
 	svc := newServiceWithStore(st, reg, ServiceConfig{
 		SignedURLSecret: "short", // intentionally < 32 bytes to verify fail-closed signer
-	}, ServiceDeps{})
+	}, ServiceDeps{
+		Tx: &fakeTxRunner{store: st},
+	})
 
 	// Multiple invalid fields directly at service layer are all collected and sorted.
 	tooMany := make([]string, maxMultiFilterLen+1)
@@ -878,7 +870,7 @@ func TestServiceListFilterValidationAndWeakSigner(t *testing.T) {
 	}
 }
 
-func TestServiceUploadAvatarEnforcesActiveCaller(t *testing.T) {
+func TestServiceUploadAvatarRequiresUploaderID(t *testing.T) {
 	localStore, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewLocal: %v", err)
@@ -888,11 +880,10 @@ func TestServiceUploadAvatarEnforcesActiveCaller(t *testing.T) {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	st := newFakeFileStore()
-	caller := &fakeAvatarCaller{}
 	svc := newServiceWithStore(st, reg, ServiceConfig{
 		SignedURLSecret: "test-secret-key-at-least-32-bytes",
 	}, ServiceDeps{
-		AvatarCaller: caller,
+		Tx: &fakeTxRunner{store: st},
 	})
 
 	pngData := makePNGBytes(t, 16, 16)
@@ -906,21 +897,25 @@ func TestServiceUploadAvatarEnforcesActiveCaller(t *testing.T) {
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != 401 {
 		t.Fatalf("nil UploaderID err = %v, want 401", err)
 	}
+	if len(st.rows) != 0 {
+		t.Fatalf("expected zero rows created when uploader check fails, got %d", len(st.rows))
+	}
 
-	// Revoked session / disabled user rejected before creating any DB row.
+	// Nil Tx runner must fail closed with 500 INTERNAL_ERROR without double-wrapping.
+	nilTxSvc := newServiceWithStore(st, reg, ServiceConfig{
+		SignedURLSecret: "test-secret-key-at-least-32-bytes",
+	}, ServiceDeps{})
 	uid := uuid.Must(uuid.NewV7())
-	caller.err = apperr.Forbidden("AUTH_ACCOUNT_DISABLED")
-	if _, err := svc.UploadAvatar(context.Background(), UploadInput{
+	if _, err := nilTxSvc.UploadAvatar(context.Background(), UploadInput{
 		Filename:   "me.png",
 		Reader:     bytes.NewReader(pngData),
 		UploaderID: &uid,
 	}); err == nil {
-		t.Fatal("expected disabled caller to be rejected")
-	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != 403 || appErr.Code != "AUTH_ACCOUNT_DISABLED" {
-		t.Fatalf("disabled caller err = %v, want 403 AUTH_ACCOUNT_DISABLED", err)
-	}
-	if len(st.rows) != 0 {
-		t.Fatalf("expected zero rows created when caller check fails, got %d", len(st.rows))
+		t.Fatal("expected UploadAvatar with nil Tx runner to fail")
+	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != 500 || appErr.Code != apperr.CodeInternal {
+		t.Fatalf("nil Tx UploadAvatar err = %v, want 500 INTERNAL_ERROR", err)
+	} else if _, nested := apperr.As(appErr.Cause); nested {
+		t.Fatalf("expected no nested *apperr.Error wrapping, got %#v", appErr.Cause)
 	}
 }
 
@@ -937,7 +932,9 @@ func TestServiceStorageFailuresMapTo503(t *testing.T) {
 	st := newFakeFileStore()
 	svc := newServiceWithStore(st, reg, ServiceConfig{
 		SignedURLSecret: "test-secret-key-at-least-32-bytes",
-	}, ServiceDeps{})
+	}, ServiceDeps{
+		Tx: &fakeTxRunner{store: st},
+	})
 
 	// Put failure is an infrastructure outage: 503 plus a failed row for janitor compensation.
 	flaky.failPut = errors.New("s3 unavailable")
@@ -1025,7 +1022,9 @@ func TestValidateAndLockAvatarFileAndSignURL(t *testing.T) {
 	svc := newServiceWithStore(st, reg, ServiceConfig{
 		SignedURLSecret: "test-secret-key-at-least-32-bytes",
 		SignedURLTTL:    5 * time.Minute,
-	}, ServiceDeps{})
+	}, ServiceDeps{
+		Tx: &fakeTxRunner{store: st},
+	})
 
 	ownerA := uuid.Must(uuid.NewV7())
 	ownerB := uuid.Must(uuid.NewV7())
@@ -1092,5 +1091,81 @@ func TestValidateAndLockAvatarFileAndSignURL(t *testing.T) {
 	}
 	if err := svc.ValidateAndLockAvatarFile(t.Context(), avatarRec.ID, ownerA); err == nil {
 		t.Fatal("expected deleting avatar file to be rejected")
+	}
+}
+
+func TestServiceAuditUsernameFallbackAndUploadAuditErrorWrapping(t *testing.T) {
+	localStore, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocal: %v", err)
+	}
+	reg, err := storage.NewRegistry(storage.DriverLocal, localStore)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	st := newFakeFileStore()
+	aud := &fakeAudit{}
+	userID := uuid.Must(uuid.NewV7())
+	svc := newServiceWithStore(st, reg, ServiceConfig{
+		MaxFileSizeBytes: 1 << 20,
+		SignedURLSecret:  "unit-test-secret-at-least-32-bytes",
+	}, ServiceDeps{
+		Tx:     &fakeTxRunner{store: st, audit: aud},
+		Actors: fakeActors{names: map[uuid.UUID]string{userID: "db_fallback_user"}},
+		Audit:  aud,
+	})
+
+	// 1. Empty UploaderUsername resolves via authctx.IdentityFromContext when uname is present.
+	ctxWithName := authctx.WithIdentity(t.Context(), authctx.Identity{
+		UserID:   userID,
+		Username: "jwt_uname_user",
+	})
+	f1, err := svc.Upload(ctxWithName, UploadInput{
+		Filename:   "ctx.txt",
+		Reader:     strings.NewReader("ctx-name"),
+		UploaderID: &userID,
+	})
+	if err != nil {
+		t.Fatalf("Upload(ctx uname) error = %v", err)
+	}
+	if len(aud.entries) != 1 || aud.entries[0].ActorUsername != "jwt_uname_user" {
+		t.Fatalf("audit entries after ctx upload = %+v, want ActorUsername=jwt_uname_user", aud.entries)
+	}
+
+	// 2. Empty UploaderUsername with legacy JWT (empty uname) falls back to Actors.ListUsernamesByIDs.
+	ctxLegacy := authctx.WithIdentity(t.Context(), authctx.Identity{
+		UserID:   userID,
+		Username: "",
+	})
+	if _, err := svc.Upload(ctxLegacy, UploadInput{
+		Filename:   "legacy.txt",
+		Reader:     strings.NewReader("legacy-jwt"),
+		UploaderID: &userID,
+	}); err != nil {
+		t.Fatalf("Upload(legacy fallback) error = %v", err)
+	}
+	if len(aud.entries) != 2 || aud.entries[1].ActorUsername != "db_fallback_user" {
+		t.Fatalf("audit entries after legacy upload = %+v, want ActorUsername=db_fallback_user", aud.entries)
+	}
+
+	// 3. Delete with empty ActorUsername also resolves via legacy DB fallback.
+	if err := svc.Delete(ctxLegacy, DeleteInput{FileID: f1.ID, ActorID: &userID}); err != nil {
+		t.Fatalf("Delete(legacy fallback) error = %v", err)
+	}
+	if len(aud.entries) != 3 || aud.entries[2].ActorUsername != "db_fallback_user" {
+		t.Fatalf("audit entries after legacy delete = %+v, want ActorUsername=db_fallback_user", aud.entries)
+	}
+
+	// 4. Internal audit 422 failure during upload must be converted to 500 INTERNAL_ERROR (never leaked as 422).
+	aud.fail = apperr.Validation([]apperr.FieldError{{Field: "action", Message: apperr.FieldRequired}})
+	_, err = svc.Upload(ctxWithName, UploadInput{
+		Filename:   "audit-fail.txt",
+		Reader:     strings.NewReader("audit-422"),
+		UploaderID: &userID,
+	})
+	appErr, ok := err.(*apperr.Error)
+	if !ok || appErr.Status != 500 || appErr.Code != apperr.CodeInternal {
+		t.Fatalf("upload with audit 422 error = (%T) %v, want direct *apperr.Error 500 INTERNAL_ERROR", err, err)
 	}
 }

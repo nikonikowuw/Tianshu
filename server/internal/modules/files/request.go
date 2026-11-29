@@ -1,7 +1,6 @@
 package files
 
 import (
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -10,12 +9,14 @@ import (
 	"tianshu/internal/platform/storage"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/pagination"
+	"tianshu/internal/shared/query"
 )
 
 const (
-	maxSearchQueryLen    = 100
-	maxMultiFilterLen    = 20
-	maxMIMETypeFilterLen = 128
+	maxSearchQueryLen      = 100
+	maxMultiFilterLen      = 20
+	maxMultiFilterRawItems = 100
+	maxMIMETypeFilterLen   = 128
 )
 
 type createSignedURLRequest struct {
@@ -25,22 +26,31 @@ type createSignedURLRequest struct {
 func parseListFilter(c *gin.Context) (ListFilter, error) {
 	var fieldErrs []apperr.FieldError
 
-	page, pageOK := parseOptionalInt(c.Query("page"), pagination.DefaultPage)
-	if !pageOK || page < 1 {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "page", Message: ErrCodeInvalidPage})
-	}
+	page, pageSize, pageErrs := query.ParsePagination(c.Query("page"), c.Query("pageSize"), query.PaginationCodes{
+		InvalidPage:     ErrCodeInvalidPage,
+		InvalidPageSize: ErrCodeInvalidPageSize,
+	})
+	fieldErrs = append(fieldErrs, pageErrs...)
 
-	pageSize, pageSizeOK := parseOptionalInt(c.Query("pageSize"), pagination.DefaultPageSize)
-	if !pageSizeOK || pageSize < pagination.MinPageSize || pageSize > pagination.MaxPageSize {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "pageSize", Message: ErrCodeInvalidPageSize})
+	categories, catOK := query.SplitMultiValuesWithGuard(c.QueryArray("category"), maxMultiFilterRawItems)
+	if !catOK {
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "category", Message: ErrCodeInvalidCategory})
+	}
+	mimeTypes, mimeOK := query.SplitMultiValuesWithGuard(c.QueryArray("mimeType"), maxMultiFilterRawItems)
+	if !mimeOK {
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "mimeType", Message: ErrCodeTooManyMIMEFilters})
+	}
+	drivers, drvOK := query.SplitMultiValuesWithGuard(c.QueryArray("driver"), maxMultiFilterRawItems)
+	if !drvOK {
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "driver", Message: ErrCodeInvalidDriver})
 	}
 
 	raw := ListFilter{
 		Pagination: pagination.Normalize(page, pageSize),
 		Q:          c.Query("q"),
-		Categories: splitMultiValues(c.QueryArray("category")),
-		MIMETypes:  splitMultiValues(c.QueryArray("mimeType")),
-		Drivers:    splitMultiValues(c.QueryArray("driver")),
+		Categories: categories,
+		MIMETypes:  mimeTypes,
+		Drivers:    drivers,
 		Sort:       c.Query("sort"),
 		Order:      c.Query("order"),
 	}
@@ -58,8 +68,8 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 	out := filter
 
 	out.Q = strings.TrimSpace(filter.Q)
-	if !isValidFilterText(out.Q) {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "q", Message: "VALIDATION_DEFAULT"})
+	if !query.IsValidText(out.Q) {
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "q", Message: apperr.FieldDefault})
 	} else if utf8.RuneCountInString(out.Q) > maxSearchQueryLen {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "q", Message: ErrCodeQueryTooLong})
 	}
@@ -85,8 +95,8 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "mimeType", Message: ErrCodeTooManyMIMEFilters})
 	} else {
 		for _, mt := range out.MIMETypes {
-			if !isValidFilterText(mt) || utf8.RuneCountInString(mt) > maxMIMETypeFilterLen {
-				fieldErrs = append(fieldErrs, apperr.FieldError{Field: "mimeType", Message: "VALIDATION_DEFAULT"})
+			if !query.IsValidText(mt) || utf8.RuneCountInString(mt) > maxMIMETypeFilterLen {
+				fieldErrs = append(fieldErrs, apperr.FieldError{Field: "mimeType", Message: apperr.FieldDefault})
 				break
 			}
 		}
@@ -97,7 +107,7 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 		sortBy = SortCreatedAt
 	}
 	if sortBy != SortCreatedAt && sortBy != SortOriginalName && sortBy != SortSizeBytes {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "sort", Message: "VALIDATION_ONE_OF"})
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "sort", Message: apperr.FieldOneOf})
 	} else {
 		out.Sort = sortBy
 	}
@@ -107,39 +117,12 @@ func validateAndNormalizeFilterFields(filter ListFilter) (ListFilter, []apperr.F
 		order = OrderDesc
 	}
 	if order != OrderAsc && order != OrderDesc {
-		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "order", Message: "VALIDATION_ONE_OF"})
+		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "order", Message: apperr.FieldOneOf})
 	} else {
 		out.Order = order
 	}
 
 	return out, fieldErrs
-}
-
-func isValidFilterText(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
-}
-
-func parseOptionalInt(raw string, fallback int) (int, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fallback, true
-	}
-	v, err := strconv.Atoi(trimmed)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
-}
-
-func splitMultiValues(rawValues []string) []string {
-	if len(rawValues) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(rawValues))
-	for _, item := range rawValues {
-		out = append(out, strings.Split(item, ",")...)
-	}
-	return out
 }
 
 func normalizeMultiValues(rawValues []string) []string {

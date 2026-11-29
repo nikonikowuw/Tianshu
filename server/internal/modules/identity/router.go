@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tianshu/internal/platform/httpserver"
+	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
 )
 
@@ -21,14 +22,14 @@ type RoutePermissions struct {
 
 // RegisterRoutes mounts user management and self-service profile endpoints under an authenticated route group.
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
-	rg.GET("/users", perms.RequireRead, h.listUsers)
-	rg.GET("/users/:id", perms.RequireRead, h.getUser)
-	rg.POST("/users", perms.RequireCreate, h.createUser)
-	rg.PATCH("/users/:id", perms.RequireUpdate, h.updateUser)
-	rg.DELETE("/users/:id", perms.RequireDelete, h.deleteUser)
+	rg.GET("/users", ensurePermGuard(perms.RequireRead), h.listUsers)
+	rg.GET("/users/:id", ensurePermGuard(perms.RequireRead), h.getUser)
+	rg.POST("/users", ensurePermGuard(perms.RequireCreate), h.createUser)
+	rg.PATCH("/users/:id", ensurePermGuard(perms.RequireUpdate), h.updateUser)
+	rg.DELETE("/users/:id", ensurePermGuard(perms.RequireDelete), h.deleteUser)
 
 	passwordRateLimit := httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
-		Limit:  passwordChangeRateLimitPerMinute,
+		Limit:  h.passwordChangeRateLimit,
 		Window: time.Minute,
 		KeyFunc: func(c *gin.Context) string {
 			if id, ok := authctx.IdentityFromContext(c.Request.Context()); ok {
@@ -42,7 +43,14 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 	profile.GET("", h.getProfile)
 	profile.PATCH("", h.updateProfile)
 	profile.PUT("/password", passwordRateLimit, h.changePassword)
-	profile.GET("/sessions", h.listProfileSessions)
-	profile.DELETE("/sessions", h.revokeOtherProfileSessions)
-	profile.DELETE("/sessions/:id", h.revokeProfileSession)
+}
+
+func ensurePermGuard(fn gin.HandlerFunc) gin.HandlerFunc {
+	if fn != nil {
+		return fn
+	}
+	return func(c *gin.Context) {
+		_ = c.Error(apperr.Forbidden(apperr.CodeForbidden))
+		c.Abort()
+	}
 }
