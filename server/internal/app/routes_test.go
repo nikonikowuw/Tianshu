@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,11 +204,9 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 		}
 	}
 
-	// Verify POST /api/v1/files/avatar is wired through auth.RequireActiveCaller (not bypassing active caller checks).
-	t.Run("POST /api/v1/files/avatar enforces wired RequireActiveCaller", func(t *testing.T) {
-		wired, _ := buildWiredTestApp(t, nil)
-		// Replace engine and auth with a nil-identity auth.Service so RequireActiveCaller cleanly fails closed
-		// with 500 INTERNAL_ERROR before reaching the multipart handler (which would return 400 on an empty body).
+	// Verify all management write endpoints in files and access are wired through auth.RequireActiveCaller.
+	t.Run("all access and files write endpoints enforce wired RequireActiveCaller", func(t *testing.T) {
+		wired, wiredCache := buildWiredTestApp(t, nil)
 		freshEngine, err := httpserver.NewEngine(httpserver.Options{
 			Env:    wired.cfg.App.Env,
 			Logger: wired.log,
@@ -215,23 +216,61 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 			t.Fatalf("NewEngine: %v", err)
 		}
 		wired.engine = freshEngine
-		wired.auth = auth.NewService(wired.cfg.Auth, nil, auth.ServiceDeps{JWT: wired.jwt})
+		wired.auth = auth.NewService(wired.cfg.Auth, nil, auth.ServiceDeps{
+			Identity: disabledCallerIdentityStub{},
+			JWT:      wired.jwt,
+		})
 		wired.registerRoutes()
 
-		avatarTok, _, err := wired.jwt.SignWithUsername(uuid.New(), uuid.New(), "avatar-check")
+		callerID := uuid.New()
+		callerTok, _, err := wired.jwt.SignWithUsername(callerID, uuid.New(), "disabled-admin")
 		if err != nil {
 			t.Fatalf("SignWithUsername: %v", err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/files/avatar", nil)
-		req.Header.Set("Authorization", "Bearer "+avatarTok)
-		rec := httptest.NewRecorder()
-		wired.Engine().ServeHTTP(rec, req)
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("POST /api/v1/files/avatar status = %d, want 500 from wired RequireActiveCaller (body=%s)", rec.Code, rec.Body.String())
+		allPerms, _ := json.Marshal(access.UserAccess{
+			Roles: []string{access.RoleCodeSuperAdmin},
+			Permissions: []string{
+				access.PermFilesUpload,
+				access.PermFilesDelete,
+				access.PermRolesCreate,
+				access.PermRolesUpdate,
+				access.PermRolesDelete,
+				access.PermMenusCreate,
+				access.PermMenusUpdate,
+				access.PermMenusDelete,
+			},
+		})
+		if err := wiredCache.Set(t.Context(), "access:user:"+callerID.String(), allPerms, time.Minute); err != nil {
+			t.Fatalf("wiredCache.Set: %v", err)
 		}
-		var errBody map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody["code"] != apperr.CodeInternal {
-			t.Fatalf("POST /api/v1/files/avatar body = %s, want INTERNAL_ERROR", rec.Body.String())
+
+		sampleID := uuid.NewString()
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/v1/files"},
+			{http.MethodPost, "/api/v1/files/avatar"},
+			{http.MethodDelete, "/api/v1/files/" + sampleID},
+			{http.MethodPost, "/api/v1/roles"},
+			{http.MethodPatch, "/api/v1/roles/" + sampleID},
+			{http.MethodDelete, "/api/v1/roles/" + sampleID},
+			{http.MethodPost, "/api/v1/menus"},
+			{http.MethodPut, "/api/v1/menus/reorder"},
+			{http.MethodPatch, "/api/v1/menus/" + sampleID},
+			{http.MethodDelete, "/api/v1/menus/" + sampleID},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+callerTok)
+			rec := httptest.NewRecorder()
+			wired.Engine().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s status = %d, want 403 from wired RequireActiveCaller (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			var errBody map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody["code"] != auth.ErrCodeAccountDisabled {
+				t.Fatalf("%s %s body = %s, want code %s", tc.method, tc.path, rec.Body.String(), auth.ErrCodeAccountDisabled)
+			}
 		}
 	})
 
@@ -299,7 +338,7 @@ func TestGlobalAPIRateLimitAndBodyLimit(t *testing.T) {
 	})
 
 	t.Run("enforces MaxRequestBodyBytes on JSON API routes without blocking file uploads", func(t *testing.T) {
-		application, memCache := buildWiredTestApp(t, func(cfg *config.Config) {
+		application, _ := buildWiredTestApp(t, func(cfg *config.Config) {
 			cfg.Server.MaxRequestBodyBytes = 64
 		})
 
@@ -320,25 +359,53 @@ func TestGlobalAPIRateLimitAndBodyLimit(t *testing.T) {
 			t.Fatalf("413 code = %v, want %s", errBody["code"], apperr.CodeTooLarge)
 		}
 
-		// File upload route must NOT be capped at 64 bytes by the outer JSON limit middleware.
-		uid := uuid.New()
-		sid := uuid.New()
-		token, _, err := application.jwt.SignWithUsername(uid, sid, "uploader")
-		if err != nil {
-			t.Fatalf("jwt.SignWithUsername() error = %v", err)
+		// Verify every configured multipart skip path matches a real POST route on the wired Engine (preventing path drift),
+		// and verify maxRequestBodyMiddleware skips those paths while capping regular JSON routes on full body read.
+		registeredPostPaths := make(map[string]bool)
+		for _, r := range application.Engine().Routes() {
+			if r.Method == http.MethodPost {
+				registeredPostPaths[r.Path] = true
+			}
 		}
-		permsJSON, _ := json.Marshal(access.UserAccess{Permissions: []string{access.PermFilesUpload}})
-		if err := memCache.Set(t.Context(), "access:user:"+uid.String(), permsJSON, time.Minute); err != nil {
-			t.Fatalf("memCache.Set() error = %v", err)
+		skipPaths := multipartUploadFullPaths()
+		for _, p := range skipPaths {
+			if !registeredPostPaths[p] {
+				t.Fatalf("multipart skip path %q does not match any registered POST route on Engine", p)
+			}
 		}
 
-		uploadReq := httptest.NewRequest(http.MethodPost, "/api/v1/files", strings.NewReader(strings.Repeat("x", 256)))
-		uploadReq.Header.Set("Authorization", "Bearer "+token)
-		uploadReq.Header.Set("Content-Type", "multipart/form-data; boundary=missing")
-		uploadRec := httptest.NewRecorder()
-		application.Engine().ServeHTTP(uploadRec, uploadReq)
-		if uploadRec.Code == http.StatusRequestEntityTooLarge {
-			t.Fatalf("upload route was wrongly capped by MaxRequestBodyBytes=64: %s", uploadRec.Body.String())
+		probeEngine, err := httpserver.NewEngine(httpserver.Options{
+			Env:    application.cfg.App.Env,
+			Logger: application.log,
+			I18n:   application.i18n,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		probeGroup := probeEngine.Group(apiV1Prefix, maxRequestBodyMiddleware(64, skipPaths...))
+		readAllHandler := func(c *gin.Context) {
+			if _, readErr := io.ReadAll(c.Request.Body); readErr != nil {
+				_ = c.Error(readErr)
+				return
+			}
+			c.Status(http.StatusOK)
+		}
+		probeGroup.POST("/roles", readAllHandler)
+		probeGroup.POST("/files", readAllHandler)
+		probeGroup.POST("/files/avatar", readAllHandler)
+
+		cappedRec := httptest.NewRecorder()
+		probeEngine.ServeHTTP(cappedRec, httptest.NewRequest(http.MethodPost, "/api/v1/roles", strings.NewReader(strings.Repeat("x", 256))))
+		if cappedRec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST /api/v1/roles oversized body status = %d, want 413", cappedRec.Code)
+		}
+
+		for _, uploadPath := range skipPaths {
+			uploadRec := httptest.NewRecorder()
+			probeEngine.ServeHTTP(uploadRec, httptest.NewRequest(http.MethodPost, uploadPath, strings.NewReader(strings.Repeat("x", 256))))
+			if uploadRec.Code != http.StatusOK {
+				t.Fatalf("POST %s status = %d, want 200 without 64-byte JSON cap (body=%s)", uploadPath, uploadRec.Code, uploadRec.Body.String())
+			}
 		}
 	})
 }
@@ -402,6 +469,94 @@ func TestInitStorageRollbackAndAppCloseReleasesStorage(t *testing.T) {
 		_, statErr := localDriver.Stat(t.Context(), "non-existent-key")
 		if !errors.Is(statErr, os.ErrClosed) {
 			t.Fatalf("Stat() after Close() err = %v, want os.ErrClosed", statErr)
+		}
+	})
+}
+
+type disabledCallerIdentityStub struct{}
+
+var _ auth.IdentityProvider = disabledCallerIdentityStub{}
+
+func (disabledCallerIdentityStub) GetAuthCredentials(context.Context, string) (auth.UserCredentials, error) {
+	return auth.UserCredentials{}, apperr.NotFound(apperr.CodeNotFound)
+}
+
+func (disabledCallerIdentityStub) GetByID(_ context.Context, userID uuid.UUID) (auth.User, error) {
+	return auth.User{
+		ID:       userID,
+		Username: "disabled-admin",
+		Status:   "disabled",
+	}, nil
+}
+
+func (disabledCallerIdentityStub) CompleteLogin(context.Context, auth.CompleteLoginInput) error {
+	return nil
+}
+
+func TestRunPeriodicJanitor(t *testing.T) {
+	t.Run("runs initial pass before long interval and repeats on subsequent ticks", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		runs := make(chan int, 1)
+		var count atomic.Int32
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runPeriodicJanitor(ctx, time.Nanosecond, time.Millisecond, func(context.Context) {
+				n := int(count.Add(1))
+				if n <= 2 {
+					runs <- n
+				}
+			})
+		}()
+
+		if got := <-runs; got != 1 {
+			t.Fatalf("first janitor run = %d, want 1", got)
+		}
+		if got := <-runs; got != 2 {
+			t.Fatalf("second janitor run = %d, want 2", got)
+		}
+		cancel()
+		wg.Wait()
+	})
+
+	t.Run("canceling during initialDelay exits cleanly without invoking task", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var count atomic.Int32
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runPeriodicJanitor(ctx, time.Hour, time.Hour, func(context.Context) {
+				count.Add(1)
+			})
+		}()
+
+		cancel()
+		wg.Wait()
+		if got := count.Load(); got != 0 {
+			t.Fatalf("task run count = %d, want 0 when canceled before initialDelay", got)
+		}
+	})
+
+	t.Run("canceling inside initial pass stops before entering periodic loop", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var count atomic.Int32
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runPeriodicJanitor(ctx, 0, time.Millisecond, func(context.Context) {
+				count.Add(1)
+				cancel()
+			})
+		}()
+
+		wg.Wait()
+		if got := count.Load(); got != 1 {
+			t.Fatalf("task run count = %d, want 1 when canceled inside initial pass", got)
 		}
 	})
 }

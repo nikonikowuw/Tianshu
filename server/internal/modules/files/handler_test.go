@@ -689,19 +689,21 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 		}
 	}
 
-	// Avatar endpoint rejects corrupt images (400 FILES_INVALID_IMAGE), non-images (400 FILES_TYPE_NOT_ALLOWED),
-	// and revoked/inactive sessions (401).
-	avatarErrEngine, _, _ := newTestFilesEngine(t, map[string]bool{}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, &callerErr)
+	// Avatar, general upload, and delete endpoints reject revoked/inactive sessions (401) and disabled accounts (403).
+	writeErrEngine, _, _ := newTestFilesEngine(t, map[string]bool{
+		"files:upload": true,
+		"files:delete": true,
+	}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, &callerErr)
 	corruptReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "bad.png", makePNGBytes(t, 16, 16)[:20])
 	rec = httptest.NewRecorder()
-	avatarErrEngine.ServeHTTP(rec, corruptReq)
+	writeErrEngine.ServeHTTP(rec, corruptReq)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), ErrCodeInvalidImage) {
 		t.Fatalf("corrupt avatar status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	pdfAvatarReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "doc.pdf", []byte("%PDF-1.4\n%%EOF\n"))
 	rec = httptest.NewRecorder()
-	avatarErrEngine.ServeHTTP(rec, pdfAvatarReq)
+	writeErrEngine.ServeHTTP(rec, pdfAvatarReq)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), ErrCodeTypeNotAllowed) {
 		t.Fatalf("pdf avatar status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -709,9 +711,37 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 	callerErr = apperr.Unauthorized(apperr.CodeUnauthorized)
 	revokedReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", makePNGBytes(t, 16, 16))
 	rec = httptest.NewRecorder()
-	avatarErrEngine.ServeHTTP(rec, revokedReq)
+	writeErrEngine.ServeHTTP(rec, revokedReq)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked session avatar upload status=%d, want 401", rec.Code)
+	}
+	revokedGeneralReq := makeMultipartFileRequest(t, "/api/v1/files", "file", "me.png", makePNGBytes(t, 16, 16))
+	rec = httptest.NewRecorder()
+	writeErrEngine.ServeHTTP(rec, revokedGeneralReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked session general upload status=%d, want 401", rec.Code)
+	}
+	revokedDelReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+uuid.Must(uuid.NewV7()).String(), nil)
+	revokedDelReq.Header.Set("Authorization", "Bearer test-token")
+	rec = httptest.NewRecorder()
+	writeErrEngine.ServeHTTP(rec, revokedDelReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked session file delete status=%d, want 401", rec.Code)
+	}
+
+	callerErr = apperr.Forbidden("AUTH_ACCOUNT_DISABLED")
+	disabledGeneralReq := makeMultipartFileRequest(t, "/api/v1/files", "file", "me.png", makePNGBytes(t, 16, 16))
+	rec = httptest.NewRecorder()
+	writeErrEngine.ServeHTTP(rec, disabledGeneralReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled caller general upload status=%d, want 403", rec.Code)
+	}
+	disabledDelReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+uuid.Must(uuid.NewV7()).String(), nil)
+	disabledDelReq.Header.Set("Authorization", "Bearer test-token")
+	rec = httptest.NewRecorder()
+	writeErrEngine.ServeHTTP(rec, disabledDelReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled caller file delete status=%d, want 403", rec.Code)
 	}
 	callerErr = nil
 
@@ -775,62 +805,74 @@ func TestAvatarRouteNilGuardFailsClosedAndRateLimitPrecedesActiveCheck(t *testin
 			}))
 			c.Next()
 		})
-		h.RegisterRoutes(authed, RoutePermissions{})
+		allowPerm := func(c *gin.Context) { c.Next() }
+		h.RegisterRoutes(authed, RoutePermissions{
+			RequireUpload: allowPerm,
+			RequireDelete: allowPerm,
+		})
 
-		req := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes)
-		rec := httptest.NewRecorder()
-		engine.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), apperr.CodeUnauthorized) {
-			t.Fatalf("nil RequireActiveCaller status=%d body=%s, want 401 UNAUTHORIZED", rec.Code, rec.Body.String())
+		for _, req := range []*http.Request{
+			makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes),
+			makeMultipartFileRequest(t, "/api/v1/files", "file", "me.png", pngBytes),
+			httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+uuid.Must(uuid.NewV7()).String(), nil),
+		} {
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), apperr.CodeUnauthorized) {
+				t.Fatalf("%s %s nil RequireActiveCaller status=%d body=%s, want 401 UNAUTHORIZED", req.Method, req.URL.Path, rec.Code, rec.Body.String())
+			}
 		}
 	})
 
 	t.Run("upload rate limit runs before RequireActiveCaller DB check", func(t *testing.T) {
-		engine, err := httpserver.NewEngine(httpserver.Options{Env: "test", I18n: bundle})
-		if err != nil {
-			t.Fatalf("NewEngine: %v", err)
-		}
-		svc := newServiceWithStore(st, reg, ServiceConfig{
-			MaxFileSizeBytes:   1 << 20,
-			MaxAvatarSizeBytes: 2 << 20,
-			SignedURLSecret:    "contract-test-secret-at-least-32-bytes",
-			UploadRateLimit:    2,
-		}, ServiceDeps{Tx: &fakeTxRunner{store: st}})
-		h := NewHandler(svc)
-		activeCalls := 0
-		authed := engine.Group("/api/v1")
-		authed.Use(func(c *gin.Context) {
-			c.Request = c.Request.WithContext(authctx.WithIdentity(c.Request.Context(), authctx.Identity{
-				UserID:    actorID,
-				SessionID: sessionID,
-				Username:  "tester",
-			}))
-			c.Next()
-		})
-		h.RegisterRoutes(authed, RoutePermissions{
-			RequireActiveCaller: func(c *gin.Context) {
-				activeCalls++
-				_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
-				c.Abort()
-			},
-		})
+		for _, targetPath := range []string{"/api/v1/files/avatar", "/api/v1/files"} {
+			engine, err := httpserver.NewEngine(httpserver.Options{Env: "test", I18n: bundle})
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			svc := newServiceWithStore(st, reg, ServiceConfig{
+				MaxFileSizeBytes:   1 << 20,
+				MaxAvatarSizeBytes: 2 << 20,
+				SignedURLSecret:    "contract-test-secret-at-least-32-bytes",
+				UploadRateLimit:    2,
+			}, ServiceDeps{Tx: &fakeTxRunner{store: st}})
+			h := NewHandler(svc)
+			activeCalls := 0
+			authed := engine.Group("/api/v1")
+			authed.Use(func(c *gin.Context) {
+				c.Request = c.Request.WithContext(authctx.WithIdentity(c.Request.Context(), authctx.Identity{
+					UserID:    actorID,
+					SessionID: sessionID,
+					Username:  "tester",
+				}))
+				c.Next()
+			})
+			h.RegisterRoutes(authed, RoutePermissions{
+				RequireUpload: func(c *gin.Context) { c.Next() },
+				RequireActiveCaller: func(c *gin.Context) {
+					activeCalls++
+					_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
+					c.Abort()
+				},
+			})
 
-		for i := 0; i < 2; i++ {
-			req := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes)
+			for i := 0; i < 2; i++ {
+				req := makeMultipartFileRequest(t, targetPath, "file", "me.png", pngBytes)
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("%s request #%d status=%d, want 401", targetPath, i+1, rec.Code)
+				}
+			}
+			req := makeMultipartFileRequest(t, targetPath, "file", "me.png", pngBytes)
 			rec := httptest.NewRecorder()
 			engine.ServeHTTP(rec, req)
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("request #%d status=%d, want 401", i+1, rec.Code)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("%s 3rd request status=%d, want 429 RATE_LIMITED before RequireActiveCaller", targetPath, rec.Code)
 			}
-		}
-		req := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "me.png", pngBytes)
-		rec := httptest.NewRecorder()
-		engine.ServeHTTP(rec, req)
-		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("3rd request status=%d, want 429 RATE_LIMITED before RequireActiveCaller", rec.Code)
-		}
-		if activeCalls != 2 {
-			t.Fatalf("RequireActiveCaller called %d times, want 2 (rate limit must precede DB check)", activeCalls)
+			if activeCalls != 2 {
+				t.Fatalf("%s RequireActiveCaller called %d times, want 2 (rate limit must precede DB check)", targetPath, activeCalls)
+			}
 		}
 	})
 

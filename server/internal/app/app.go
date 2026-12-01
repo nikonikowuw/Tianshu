@@ -376,9 +376,34 @@ func (a *App) Run(ctx context.Context) error {
 	return runErr
 }
 
-func (a *App) runAuditRetentionJanitor(ctx context.Context) {
-	const janitorInterval = 24 * time.Hour
-	ticker := time.NewTicker(janitorInterval)
+func runPeriodicJanitor(
+	ctx context.Context,
+	initialDelay time.Duration,
+	interval time.Duration,
+	task func(ctx context.Context),
+) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	if initialDelay > 0 {
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			task(ctx)
+		}
+	} else {
+		task(ctx)
+	}
+
+	if ctx.Err() != nil || interval <= 0 {
+		return
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -386,65 +411,66 @@ func (a *App) runAuditRetentionJanitor(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			purgeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			deleted, err := a.audit.PurgeExpired(purgeCtx, a.cfg.Audit.RetentionDays)
-			cancel()
-			if err != nil && !errors.Is(err, context.Canceled) {
-				a.log.Warn("audit retention cleanup failed", "error", err)
-			} else if deleted > 0 {
-				a.log.Info("audit retention cleanup completed", "deleted", deleted, "retention_days", a.cfg.Audit.RetentionDays)
-			}
+			task(ctx)
 		}
 	}
+}
+
+func (a *App) runAuditRetentionJanitor(ctx context.Context) {
+	const (
+		initialDelay    = 2 * time.Minute
+		janitorInterval = 24 * time.Hour
+	)
+	runPeriodicJanitor(ctx, initialDelay, janitorInterval, func(parentCtx context.Context) {
+		purgeCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
+		defer cancel()
+
+		deleted, err := a.audit.PurgeExpired(purgeCtx, a.cfg.Audit.RetentionDays)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			a.log.Warn("audit retention cleanup failed", "error", err)
+		} else if deleted > 0 {
+			a.log.Info("audit retention cleanup completed", "deleted", deleted, "retention_days", a.cfg.Audit.RetentionDays)
+		}
+	})
 }
 
 func (a *App) runFileOrphanJanitor(ctx context.Context) {
 	const (
+		initialDelay    = 30 * time.Second
 		janitorInterval = 30 * time.Minute
 		pendingTTL      = 15 * time.Minute
 		batchLimit      = int32(100)
 	)
-	ticker := time.NewTicker(janitorInterval)
-	defer ticker.Stop()
+	runPeriodicJanitor(ctx, initialDelay, janitorInterval, func(parentCtx context.Context) {
+		cleanCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
+		defer cancel()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cleanCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			cleaned, err := a.files.CleanupOrphans(cleanCtx, pendingTTL, batchLimit)
-			cancel()
-			if err != nil && !errors.Is(err, context.Canceled) {
-				a.log.Warn("file orphan cleanup failed", "error", err)
-			} else if cleaned > 0 {
-				a.log.Info("file orphan cleanup completed", "cleaned", cleaned)
-			}
+		cleaned, err := a.files.CleanupOrphans(cleanCtx, pendingTTL, batchLimit)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			a.log.Warn("file orphan cleanup failed", "error", err)
+		} else if cleaned > 0 {
+			a.log.Info("file orphan cleanup completed", "cleaned", cleaned)
 		}
-	}
+	})
 }
 
 func (a *App) runSessionCleanupJanitor(ctx context.Context) {
-	const janitorInterval = 6 * time.Hour
+	const (
+		initialDelay    = time.Minute
+		janitorInterval = 6 * time.Hour
+	)
 	retention := time.Duration(a.cfg.Auth.SessionRetentionDays) * 24 * time.Hour
-	ticker := time.NewTicker(janitorInterval)
-	defer ticker.Stop()
+	runPeriodicJanitor(ctx, initialDelay, janitorInterval, func(parentCtx context.Context) {
+		cleanCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
+		defer cancel()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cleanCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			deleted, err := a.auth.PurgeExpiredSessions(cleanCtx, retention)
-			cancel()
-			if err != nil && !errors.Is(err, context.Canceled) {
-				a.log.Warn("session cleanup failed", "error", err)
-			} else if deleted > 0 {
-				a.log.Info("session cleanup completed", "deleted", deleted)
-			}
+		deleted, err := a.auth.PurgeExpiredSessions(cleanCtx, retention)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			a.log.Warn("session cleanup failed", "error", err)
+		} else if deleted > 0 {
+			a.log.Info("session cleanup completed", "deleted", deleted)
 		}
-	}
+	})
 }
 
 // Close gracefully drains HTTP connections and releases platform resources.

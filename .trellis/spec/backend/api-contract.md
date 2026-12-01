@@ -218,17 +218,17 @@
 
 - 响应 `200`：`RoleDTO`；不存在返回 `404 ACCESS_ROLE_NOT_FOUND`。
 
-### `POST /api/v1/roles`（`roles:create`）
+### `POST /api/v1/roles`（`roles:create` + 操作者账号活跃且会话未吊销）
 
 - 请求：`{ code, name, description?, permissions[] }`（`code` 2–64 位小写字母开头 `[a-z0-9_-]`，`name` 1–100 字符，`description` ≤500 字符，`permissions` 为已注册权限码集合，自动去重排序）。
 - 响应 `201`：`RoleDTO`。编码冲突返 `409 ROLES_CODE_CONFLICT`；未知权限码或非法字段返 `422 VALIDATION_FAILED`；同事务写 `role.create` 审计。
 
-### `PATCH /api/v1/roles/:id`（`roles:update`）
+### `PATCH /api/v1/roles/:id`（`roles:update` + 操作者账号活跃且会话未吊销）
 
 - 请求（可选指针语义，`code` 不可修改）：`{ name?, description?, permissions? }`。
 - 响应 `200`：`RoleDTO`。系统内置角色禁止修改（`409 ROLES_SYSTEM_IMMUTABLE`）；不存在返 `404 ACCESS_ROLE_NOT_FOUND`；权限变更在最外层事务提交后主动失效关联用户权限缓存，同事务写 `role.update` 审计。
 
-### `DELETE /api/v1/roles/:id`（`roles:delete`）
+### `DELETE /api/v1/roles/:id`（`roles:delete` + 操作者账号活跃且会话未吊销）
 
 - 响应 `204`（无响应体）。系统内置角色禁止删除（`409 ROLES_SYSTEM_IMMUTABLE`）；仍绑定用户的角色禁止删除（`409 ROLES_IN_USE`）；不存在返 `404 ACCESS_ROLE_NOT_FOUND`；同事务写 `role.delete` 审计。
 
@@ -273,24 +273,24 @@
 
 - `GET /api/v1/menus/tree`（`menus:read` 或 `roles:read`）：返回完整菜单树 `{ "items": [MenuNodeDTO...] }`（按 `sortOrder ASC, createdAt ASC, id ASC` 排序）。
 - `GET /api/v1/menus/user`（已登录即可）：返回当前用户有权限且 `visible=true`、`status='active'` 的导航菜单树 `{ "items": [MenuNodeDTO...] }`（自动裁剪无可见子项的空目录与 `button` 节点）。
-- `POST /api/v1/menus`（`menus:create`）：新增目录/菜单/按钮节点，返回 `201 MenuNodeDTO`。
-- `PATCH /api/v1/menus/:id`（`menus:update`）：编辑节点、调整 `parentId` 与 `sortOrder`，返回 `200 MenuNodeDTO`。系统菜单不可修改 `code`/`type`（`409 MENUS_SYSTEM_IMMUTABLE`），自定义菜单不可修改 `code`（`422 code: ACCESS_MENU_CODE_IMMUTABLE`）。
-- `PUT /api/v1/menus/reorder`（`menus:update`）：批量调整菜单节点父级与排序 `{ "items": [{ "id", "parentId", "sortOrder" }] }`（1–500 项），返回 `200 { "items": [MenuNodeDTO...] }`。
-- `DELETE /api/v1/menus/:id`（`menus:delete`）：删除自定义叶子菜单节点，返回 `204`。
+- `POST /api/v1/menus`（`menus:create` + 操作者账号活跃且会话未吊销）：新增目录/菜单/按钮节点，返回 `201 MenuNodeDTO`。
+- `PATCH /api/v1/menus/:id`（`menus:update` + 操作者账号活跃且会话未吊销）：编辑节点、调整 `parentId` 与 `sortOrder`，返回 `200 MenuNodeDTO`。系统菜单不可修改 `code`/`type`（`409 MENUS_SYSTEM_IMMUTABLE`），自定义菜单不可修改 `code`（`422 code: ACCESS_MENU_CODE_IMMUTABLE`）。
+- `PUT /api/v1/menus/reorder`（`menus:update` + 操作者账号活跃且会话未吊销）：批量调整菜单节点父级与排序 `{ "items": [{ "id", "parentId", "sortOrder" }] }`（1–500 项），返回 `200 { "items": [MenuNodeDTO...] }`。
+- `DELETE /api/v1/menus/:id`（`menus:delete` + 操作者账号活跃且会话未吊销）：删除自定义叶子菜单节点，返回 `204`。
 - `MenuNodeDTO` 字段：`id`、`parentId`（UUID 或 `null`）、`type`（`directory` / `menu` / `button`）、`code`、`title`（系统菜单优先按 `Accept-Language` 翻译）、`path`、`icon`、`permissionCode`、`sortOrder`、`visible`、`status`（`active` / `disabled`）、`isSystem`、`children`（`MenuNodeDTO[]`，空为 `[]`）、`createdBy` / `updatedBy`（UUID 或 `null`）、`createdAt` / `updatedAt`（RFC3339）。
 - `access` 模块字段级校验键（通过 `422 VALIDATION_FAILED` 的 `errors[].message` 翻译返回）：`ACCESS_INVALID_ROLE_CODE`、`ACCESS_INVALID_ROLE_NAME`、`ACCESS_INVALID_ROLE_DESCRIPTION`、`ACCESS_INVALID_PERMISSION_CODE`、`ACCESS_INVALID_NUMBER`、`ACCESS_INVALID_BOOL`、`ACCESS_INVALID_MENU_CODE`、`ACCESS_MENU_CODE_IMMUTABLE`、`ACCESS_INVALID_MENU_TYPE`、`ACCESS_INVALID_MENU_TITLE`、`ACCESS_INVALID_MENU_PATH`、`ACCESS_INVALID_MENU_ICON`、`ACCESS_INVALID_MENU_STATUS`、`ACCESS_DUPLICATE_MENU_ID`、`MENUS_INVALID_PARENT`。
 
 ## 13. Files 端点契约
 
 - `GET /api/v1/files/config`（已登录即可）：返回上传策略 `{ "maxFileSizeBytes", "maxAvatarSizeBytes", "allowedExtensions" }`，供前端文件选择器与大小提示使用；前端不得硬编码后端可配置的上限与类型。配置扩展 `storage.allowed_mime_types` 仅接受可映射安全扩展名的类型，忽略含危险/可执行扩展名或无法安全映射的类型。
-- `POST /api/v1/files`（`files:upload` + 限流 20 次/分钟/用户）：`multipart/form-data` 字段 `file`；执行有界读取（含 `MaxBytesError` 与 `multipart.ErrMessageTooLarge` 统一返 `413 FILES_TOO_LARGE`）、文件名清洗后内容嗅探 + 扩展名交叉校验（显式拒绝 `image/svg+xml` 与 HTML/JS）、SHA-256 计算、`pending`→`ready` 两阶段持久化与 `file.upload` 审计；返回 `201 FileDTO`。
+- `POST /api/v1/files`（`files:upload` + 限流 20 次/分钟/用户 + 操作者账号活跃且会话未吊销）：`multipart/form-data` 字段 `file`；执行有界读取（含 `MaxBytesError` 与 `multipart.ErrMessageTooLarge` 统一返 `413 FILES_TOO_LARGE`）、文件名清洗后内容嗅探 + 扩展名交叉校验（显式拒绝 `image/svg+xml` 与 HTML/JS）、SHA-256 计算、`pending`→`ready` 两阶段持久化与 `file.upload` 审计；返回 `201 FileDTO`。
 - `POST /api/v1/files/avatar`（已登录且账号活跃、会话未吊销 + 限流 20 次/分钟/用户）：`multipart/form-data` 字段 `file`；上限默认 2 MiB，仅允许安全位图格式并经纯 Go 缩放至 ≤512px 重编码为 PNG 剥离全部 EXIF 元数据，写 `file.upload_avatar` 审计；返回 `201 FileDTO`。
 - `GET /api/v1/files`（`files:read`）：查询 `status = 'ready'` 分页列表，支持 `page`、`pageSize`、`q`（文件名 `ILIKE`，合法 UTF-8 且不含 NUL、≤100 字符）、`category`（`image` / `document`）、`mimeType`（≤20 项，每项为合法 UTF-8、不含 NUL 且 ≤128 字符）、`driver`（`local` / `s3`）、`sort`（白名单 `created_at` / `original_name` / `size_bytes`）、`order`（`asc` / `desc`）；多值筛选兼容重复键与逗号分隔；默认排序 `created_at DESC, id DESC`；参数非法返回 `422 VALIDATION_FAILED`（字段级错误码含 `FILES_INVALID_PAGE`、`FILES_INVALID_PAGE_SIZE`、`FILES_QUERY_TOO_LONG`、`FILES_INVALID_CATEGORY`、`FILES_INVALID_DRIVER`、`FILES_TOO_MANY_MIME_FILTERS`、`VALIDATION_ONE_OF`、`VALIDATION_DEFAULT`）；返回 `200 Paginated<FileDTO>`。
 - `GET /api/v1/files/:id`（`files:read`）：返回 `200 FileDTO`，不存在返回 `404 FILES_NOT_FOUND`。
 - `GET /api/v1/files/:id/content`（`files:read`，可选 `?download=1` 或 `?download=true`）：按记录的 `storage_driver` 路由驱动流式输出；内置安全位图默认 `inline`（带下载参数为 `attachment`），非内置安全位图强制 `Content-Disposition: attachment`（`filename*` 按 RFC 8187 编码），始终附带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox` 与 `Cache-Control: private, no-store`。
 - `POST /api/v1/files/:id/signed-url`（`files:read`，可选 `{ "disposition": "inline" | "attachment" }`，非法值返 `422` `disposition: FILES_INVALID_DISPOSITION`）：签发短时 HMAC-SHA256 访问链接 `{ "url": "/api/v1/files/signed/<token>", "expiresAt": "..." }`（默认 5 分钟；非内置安全位图强制 `attachment`）。
 - `GET /api/v1/files/signed/:token`（公开验签路由，免 Bearer）：校验 HMAC 签名与过期时间后流式输出，使用与 `/content` 相同的安全响应头策略；无效或过期返回 `401 FILES_INVALID_SIGNED_URL`。
-- `DELETE /api/v1/files/:id`（`files:delete`）：事务内校验无未删除用户头像引用（命中返回 `409 FILES_IN_USE`）后标为 `deleting` 并写 `file.delete` 审计；事务提交后删除存储对象再物理删行，存储失败由后台 Janitor 经宽限期后重试清理；返回 `204`。
+- `DELETE /api/v1/files/:id`（`files:delete` + 操作者账号活跃且会话未吊销）：事务内校验无未删除用户头像引用（命中返回 `409 FILES_IN_USE`）后标为 `deleting` 并写 `file.delete` 审计；事务提交后删除存储对象再物理删行，存储失败由后台 Janitor 经宽限期后重试清理；返回 `204`。
 
 `FileDTO` 字段：`id`、`originalName`、`mimeType`、`category`（`image` / `document`）、`sizeBytes`、`sha256`、`storageDriver`（`local` / `s3`）、`isImage`（与 `category === 'image'` 口径一致）、`uploader`（`{ id, username }` 或 `null`）、`createdAt` / `updatedAt`（RFC3339）。`SignedFileURLDTO` 字段：`url`、`expiresAt`（RFC3339）。`UploadPolicyDTO` 字段：`maxFileSizeBytes`、`maxAvatarSizeBytes`、`allowedExtensions`（含点号、升序、无重复）。
 
