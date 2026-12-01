@@ -36,8 +36,7 @@ func (a *App) registerRoutes() {
 	if a.cfg.Server.MaxRequestBodyBytes > 0 {
 		apiV1.Use(maxRequestBodyMiddleware(
 			a.cfg.Server.MaxRequestBodyBytes,
-			apiV1Prefix+"/files",
-			apiV1Prefix+"/files/avatar",
+			multipartUploadFullPaths()...,
 		))
 	}
 
@@ -79,17 +78,18 @@ func (a *App) registerRoutes() {
 		if a.authHandler != nil {
 			a.authHandler.RegisterRoutes(authedV1)
 		}
-		if a.accessHandler != nil && a.access != nil {
+		if a.accessHandler != nil && a.access != nil && a.auth != nil {
 			a.accessHandler.RegisterRoutes(authedV1, access.RoutePermissions{
-				RequireRead:       access.RequirePermission(a.access, access.PermRolesRead),
-				RequireOptions:    access.RequireAnyPermission(a.access, access.PermUsersRead, access.PermRolesRead),
-				RequireCreate:     access.RequirePermission(a.access, access.PermRolesCreate),
-				RequireUpdate:     access.RequirePermission(a.access, access.PermRolesUpdate),
-				RequireDelete:     access.RequirePermission(a.access, access.PermRolesDelete),
-				RequireMenuRead:   access.RequireAnyPermission(a.access, access.PermMenusRead, access.PermRolesRead),
-				RequireMenuCreate: access.RequirePermission(a.access, access.PermMenusCreate),
-				RequireMenuUpdate: access.RequirePermission(a.access, access.PermMenusUpdate),
-				RequireMenuDelete: access.RequirePermission(a.access, access.PermMenusDelete),
+				RequireRead:         access.RequirePermission(a.access, access.PermRolesRead),
+				RequireOptions:      access.RequireAnyPermission(a.access, access.PermUsersRead, access.PermRolesRead),
+				RequireCreate:       access.RequirePermission(a.access, access.PermRolesCreate),
+				RequireUpdate:       access.RequirePermission(a.access, access.PermRolesUpdate),
+				RequireDelete:       access.RequirePermission(a.access, access.PermRolesDelete),
+				RequireMenuRead:     access.RequireAnyPermission(a.access, access.PermMenusRead, access.PermRolesRead),
+				RequireMenuCreate:   access.RequirePermission(a.access, access.PermMenusCreate),
+				RequireMenuUpdate:   access.RequirePermission(a.access, access.PermMenusUpdate),
+				RequireMenuDelete:   access.RequirePermission(a.access, access.PermMenusDelete),
+				RequireActiveCaller: auth.RequireActiveCaller(a.auth),
 			})
 		}
 		if a.identityHandler != nil && a.access != nil {
@@ -131,6 +131,13 @@ func (a *App) registerRoutes() {
 		}
 		spaHandler.ServeHTTP(c.Writer, c.Request)
 	})
+}
+
+func multipartUploadFullPaths() []string {
+	return []string{
+		apiV1Prefix + "/files",
+		apiV1Prefix + "/files/avatar",
+	}
 }
 
 func maxRequestBodyMiddleware(limitBytes int64, skipPaths ...string) gin.HandlerFunc {

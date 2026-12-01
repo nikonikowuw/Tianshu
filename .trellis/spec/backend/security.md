@@ -19,7 +19,7 @@
 - 有效期默认 15 分钟；允许 30 秒 clock skew；解析时固定算法，禁止接受 `none` 或客户端指定算法。
 - **不把 roles/permissions 写进 JWT**。权限每次从缓存/数据库读取，角色变更才能立即生效。
 - Access Token 只放前端内存；禁止 localStorage、sessionStorage、JS 可读 Cookie。
-- 登出/禁用/删除用户后，Access Token 最多还有 15 分钟残余有效期；文档与测试必须明确这个窗口。
+- 登出/禁用/删除用户后，Access Token 最多还有 15 分钟残余有效期（仅影响免实时会话校验的只读端点；所有管理端与个人中心写端点均实时核验账号与会话活跃态）；文档与测试必须明确这个窗口。
 
 ## 3. Refresh Token 与 Session
 
@@ -33,9 +33,9 @@
 - 改密：校验旧密码，在行锁事务（`SELECT ... FOR UPDATE`）内二次核验账号活跃态、当前会话仍活跃且密码哈希未被并发修改，随后写入新哈希并按 `revokeOtherSessions` 开关（默认 `true`）吊销除当前 session 外的所有会话；可选择轮换当前 session。
 - 个人中心与活跃会话端点（`/api/v1/profile*`）：除 JWT 验签与用户活跃态检查外，每次请求校验调用者 `session_id` 在 `user_sessions` 中仍处于未吊销且未过期状态（写操作在按 `userID` 咨询锁串行化的事务内 `FOR SHARE` 校验，避免双设备并发互踢或与改密并发触发行锁 AB-BA 死锁），防止已被踢下线的旧设备在 Access Token 剩余窗口内反踢合法会话或篡改资料/密码。身份恢复端点 `GET /api/v1/auth/me` 同样校验 `session_id` 活跃态（不活跃返回 `401 AUTH_UNAUTHORIZED`），避免被踢下线设备在残余窗口内继续以登录态恢复会话。
 - 禁用/软删除用户/管理员重置他人密码：显式吊销该用户全部 session（软删除不触发外键 `ON DELETE CASCADE`）；若存在物理清理，再由外键级联清理 `user_sessions`。
-- **用户管理提权与自我保护**：只有当前持有 `super_admin` 角色的操作者可以授予/撤销 `super_admin` 角色，以及编辑、禁用或删除 `super_admin` 账号（否则返回 `403 USERS_SUPER_ADMIN_PROTECTED`）；操作者禁止删除自身、禁用自身或移除自身的 `super_admin` 角色（`409 USERS_SELF_OPERATION_FORBIDDEN`）。用户管理写端点（`POST /api/v1/users`、`PATCH /api/v1/users/:id`、`DELETE /api/v1/users/:id`）均在咨询锁（`usersSuperAdminGuardKey`）串行化事务内校验操作者账号未软删除（`401`）、处于 `active` 状态（`403 AUTH_ACCOUNT_DISABLED`）且当前 `session_id` 仍活跃（`FOR SHARE`，`401`），防止被禁用或被踢下线的管理员在 Access Token 残余窗口内自我解禁、创建后门 `super_admin` 或篡改他人账号，并消除 `POST /api/v1/users` 授予 `super_admin` 时的并发降权 TOCTOU 竞态。
+- **管理端写端点活跃态守卫与提权/自我保护**：所有管理端写端点——包括用户管理（`POST /api/v1/users`、`PATCH /api/v1/users/:id`、`DELETE /api/v1/users/:id`）、角色与菜单管理（`POST/PATCH/DELETE /api/v1/roles*`、`POST/PUT/PATCH/DELETE /api/v1/menus*`）以及文件管理（`POST /api/v1/files`、`POST /api/v1/files/avatar`、`DELETE /api/v1/files/:id`）——均实时校验操作者账号未软删除（`401`）、处于 `active` 状态（`403 AUTH_ACCOUNT_DISABLED`）且当前 `session_id` 仍活跃未吊销（`401`），防止被禁用或被踢下线的管理员在 Access Token 残余窗口内篡改角色/菜单或上传/删除系统文件。其中用户管理写端点进一步在咨询锁（`usersSuperAdminGuardKey`）串行化事务内通过 `FOR SHARE` 锁定操作者会话并执行提权与自我保护校验：只有当前持有 `super_admin` 角色的操作者可以授予/撤销 `super_admin` 角色，以及编辑、禁用或删除 `super_admin` 账号（否则返回 `403 USERS_SUPER_ADMIN_PROTECTED`）；操作者禁止删除自身、禁用自身或移除自身的 `super_admin` 角色（`409 USERS_SELF_OPERATION_FORBIDDEN`），消除 `POST /api/v1/users` 授予 `super_admin` 时的并发降权 TOCTOU 竞态。
 - 会话列表只返回当前用户自己的记录；`id`、IP、UA、最近使用时间、当前设备标记；不返回 token/hash。
-- 过期 session 与过期 `refresh_token_history` 由 janitor 按 `auth.session_retention_days`（默认 7 天，`0` 禁用）定期分批清理；已吊销会话保留至过期后再清理以维持重放检测。
+- 过期 session 与过期 `refresh_token_history` 由 janitor 按 `auth.session_retention_days`（默认 7 天，`0` 禁用）定期分批清理（启动后经短时错峰延迟立即执行首轮清理，再进入固定周期调度，避免高频滚动发版饿死清理任务；`files` 与 `audit` 后台 janitor 同理）；已吊销会话保留至过期后再清理以维持重放检测。
 
 ## 4. 登录、Setup 与登出
 

@@ -101,6 +101,7 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 		c.Next()
 	}
 
+	var activeCallerErr error
 	api := engine.Group("/api/v1", mockAuth)
 	NewHandler(svc, bundle).RegisterRoutes(api, RoutePermissions{
 		RequireRead:       RequirePermission(svc, PermRolesRead),
@@ -112,6 +113,14 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 		RequireMenuCreate: RequirePermission(svc, PermMenusCreate),
 		RequireMenuUpdate: RequirePermission(svc, PermMenusUpdate),
 		RequireMenuDelete: RequirePermission(svc, PermMenusDelete),
+		RequireActiveCaller: func(c *gin.Context) {
+			if activeCallerErr != nil {
+				_ = c.Error(activeCallerErr)
+				c.Abort()
+				return
+			}
+			c.Next()
+		},
 	})
 
 	t.Run("unauthenticated and forbidden requests are rejected", func(t *testing.T) {
@@ -331,6 +340,38 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 			assertErrorContract(t, notFoundRec, http.StatusNotFound, ErrCodeRoleNotFound)
 		}
 	})
+
+	t.Run("all role and menu write endpoints reject disabled or revoked-session callers", func(t *testing.T) {
+		sampleID := uuid.Must(uuid.NewV7()).String()
+		writeTargets := []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPost, "/api/v1/roles", `{"code":"active_guard","name":"Active Guard"}`},
+			{http.MethodPatch, "/api/v1/roles/" + sampleID, `{"name":"Updated"}`},
+			{http.MethodDelete, "/api/v1/roles/" + sampleID, ""},
+			{http.MethodPost, "/api/v1/menus", `{"type":"menu","code":"guard_menu","title":"Guard","path":"/guard"}`},
+			{http.MethodPut, "/api/v1/menus/reorder", `{"items":[{"id":"` + sampleID + `","sortOrder":1}]}`},
+			{http.MethodPatch, "/api/v1/menus/" + sampleID, `{"title":"Updated"}`},
+			{http.MethodDelete, "/api/v1/menus/" + sampleID, ""},
+		}
+
+		activeCallerErr = apperr.Unauthorized(apperr.CodeUnauthorized)
+		for _, tc := range writeTargets {
+			rec := doJSONReq(engine, tc.method, tc.path, "admin", "en-US", tc.body)
+			assertErrorContract(t, rec, http.StatusUnauthorized, apperr.CodeUnauthorized)
+		}
+
+		activeCallerErr = apperr.Forbidden("AUTH_ACCOUNT_DISABLED")
+		for _, tc := range writeTargets {
+			rec := doJSONReq(engine, tc.method, tc.path, "admin", "en-US", tc.body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s disabled status = %d, want 403 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		}
+		activeCallerErr = nil
+	})
 }
 
 func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
@@ -341,23 +382,75 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 	if err := bundle.RegisterFS("access", LocalesFS, "locales"); err != nil {
 		t.Fatalf("RegisterFS(access) error = %v", err)
 	}
-	engine, err := httpserver.NewEngine(httpserver.Options{
-		Env:    "test",
-		Logger: logger.New("test", "error", io.Discard),
-		I18n:   bundle,
-	})
-	if err != nil {
-		t.Fatalf("NewEngine() error = %v", err)
-	}
 	svc := newServiceWithStore(newFakeStore(), ServiceDeps{
 		Tx:   fakeTxRunner{},
 		I18n: bundle,
 		Log:  logger.New("test", "error", io.Discard),
 	})
-	NewHandler(svc, bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{})
 
-	rec := doJSONReq(engine, http.MethodGet, "/api/v1/roles", "", "en-US", "")
-	assertErrorContract(t, rec, http.StatusForbidden, apperr.CodeForbidden)
+	t.Run("nil permission guards fail closed with 403", func(t *testing.T) {
+		engine, err := httpserver.NewEngine(httpserver.Options{
+			Env:    "test",
+			Logger: logger.New("test", "error", io.Discard),
+			I18n:   bundle,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine() error = %v", err)
+		}
+		NewHandler(svc, bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{})
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/v1/roles"},
+			{http.MethodPost, "/api/v1/roles"},
+			{http.MethodPost, "/api/v1/menus"},
+		} {
+			rec := doJSONReq(engine, tc.method, tc.path, "", "en-US", "")
+			assertErrorContract(t, rec, http.StatusForbidden, apperr.CodeForbidden)
+		}
+	})
+
+	t.Run("nil RequireActiveCaller fails closed with 401 on all write endpoints", func(t *testing.T) {
+		engine, err := httpserver.NewEngine(httpserver.Options{
+			Env:    "test",
+			Logger: logger.New("test", "error", io.Discard),
+			I18n:   bundle,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine() error = %v", err)
+		}
+		allowPerm := func(c *gin.Context) { c.Next() }
+		NewHandler(svc, bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{
+			RequireRead:       allowPerm,
+			RequireOptions:    allowPerm,
+			RequireCreate:     allowPerm,
+			RequireUpdate:     allowPerm,
+			RequireDelete:     allowPerm,
+			RequireMenuRead:   allowPerm,
+			RequireMenuCreate: allowPerm,
+			RequireMenuUpdate: allowPerm,
+			RequireMenuDelete: allowPerm,
+		})
+
+		sampleID := uuid.Must(uuid.NewV7()).String()
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/v1/roles"},
+			{http.MethodPatch, "/api/v1/roles/" + sampleID},
+			{http.MethodDelete, "/api/v1/roles/" + sampleID},
+			{http.MethodPost, "/api/v1/menus"},
+			{http.MethodPut, "/api/v1/menus/reorder"},
+			{http.MethodPatch, "/api/v1/menus/" + sampleID},
+			{http.MethodDelete, "/api/v1/menus/" + sampleID},
+		} {
+			rec := doJSONReq(engine, tc.method, tc.path, "", "en-US", "")
+			assertErrorContract(t, rec, http.StatusUnauthorized, apperr.CodeUnauthorized)
+		}
+	})
 }
 
 func assertErrorContract(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) map[string]any {

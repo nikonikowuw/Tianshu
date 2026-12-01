@@ -38,15 +38,17 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 		},
 	})
 
+	active := ensureActiveGuard(perms.RequireActiveCaller)
+
 	g := rg.Group("/files")
 	g.GET("/config", h.uploadPolicy)
 	g.GET("", ensurePermGuard(perms.RequireRead), h.list)
-	g.POST("", ensurePermGuard(perms.RequireUpload), uploadRateLimit, h.upload)
-	g.POST("/avatar", uploadRateLimit, ensureActiveGuard(perms.RequireActiveCaller), h.uploadAvatar)
+	g.POST("", ensurePermGuard(perms.RequireUpload), uploadRateLimit, active, h.upload)
+	g.POST("/avatar", uploadRateLimit, active, h.uploadAvatar)
 	g.GET("/:id", ensurePermGuard(perms.RequireRead), h.get)
 	g.GET("/:id/content", ensurePermGuard(perms.RequireRead), h.content)
 	g.POST("/:id/signed-url", ensurePermGuard(perms.RequireRead), h.createSignedURL)
-	g.DELETE("/:id", ensurePermGuard(perms.RequireDelete), h.deleteFile)
+	g.DELETE("/:id", ensurePermGuard(perms.RequireDelete), active, h.deleteFile)
 }
 
 func ensurePermGuard(fn gin.HandlerFunc) gin.HandlerFunc {

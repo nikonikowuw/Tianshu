@@ -357,15 +357,16 @@ func TestMenuHTTPRoutesContract(t *testing.T) {
 	})
 
 	NewHandler(svc, bundle).RegisterRoutes(api, RoutePermissions{
-		RequireRead:       RequirePermission(svc, PermRolesRead),
-		RequireOptions:    RequireAnyPermission(svc, PermUsersRead, PermRolesRead),
-		RequireCreate:     RequirePermission(svc, PermRolesCreate),
-		RequireUpdate:     RequirePermission(svc, PermRolesUpdate),
-		RequireDelete:     RequirePermission(svc, PermRolesDelete),
-		RequireMenuRead:   RequireAnyPermission(svc, PermMenusRead, PermRolesRead),
-		RequireMenuCreate: RequirePermission(svc, PermMenusCreate),
-		RequireMenuUpdate: RequirePermission(svc, PermMenusUpdate),
-		RequireMenuDelete: RequirePermission(svc, PermMenusDelete),
+		RequireRead:         RequirePermission(svc, PermRolesRead),
+		RequireOptions:      RequireAnyPermission(svc, PermUsersRead, PermRolesRead),
+		RequireCreate:       RequirePermission(svc, PermRolesCreate),
+		RequireUpdate:       RequirePermission(svc, PermRolesUpdate),
+		RequireDelete:       RequirePermission(svc, PermRolesDelete),
+		RequireMenuRead:     RequireAnyPermission(svc, PermMenusRead, PermRolesRead),
+		RequireMenuCreate:   RequirePermission(svc, PermMenusCreate),
+		RequireMenuUpdate:   RequirePermission(svc, PermMenusUpdate),
+		RequireMenuDelete:   RequirePermission(svc, PermMenusDelete),
+		RequireActiveCaller: func(c *gin.Context) { c.Next() },
 	})
 
 	doReq := func(method, path string, body any, lang string) *httptest.ResponseRecorder {
