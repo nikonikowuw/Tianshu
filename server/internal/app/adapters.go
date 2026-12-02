@@ -14,6 +14,10 @@ import (
 	"tianshu/internal/shared/apperr"
 )
 
+// Adapter convention: every adapter holds its wrapped module component in a field named `svc`
+// that is set in the composite literal at construction time and never reassigned afterwards
+// (enforced by TestAppNoAdapterBackfill in arch_test.go).
+
 // setupIdentityAdapter bridges identity.Service into setup.IdentityManager without coupling modules.
 type setupIdentityAdapter struct {
 	svc *identity.Service
@@ -205,51 +209,53 @@ func toIdentityRoleRefs(in []access.RoleRef) []identity.RoleRef {
 	return out
 }
 
-// identitySessionAdapter bridges auth.Service into identity.SessionManager using late binding to break construction order cycles.
+// identitySessionAdapter bridges auth.SessionRegistry into identity.SessionManager.
+// SessionRegistry has no identity dependency, so it is constructed first and never backfilled.
 type identitySessionAdapter struct {
-	svc *auth.Service
+	svc *auth.SessionRegistry
 }
 
 var _ identity.SessionManager = (*identitySessionAdapter)(nil)
 
 func (a *identitySessionAdapter) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error {
 	if a.svc == nil {
-		return apperr.Internal(errors.New("identity session adapter: auth service not initialized"))
+		return apperr.Internal(errors.New("identity session adapter: auth session registry not initialized"))
 	}
 	return a.svc.RevokeAllUserSessions(ctx, userID)
 }
 
 func (a *identitySessionAdapter) IsSessionActive(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
 	if a.svc == nil {
-		return false, apperr.Internal(errors.New("identity session adapter: auth service not initialized"))
+		return false, apperr.Internal(errors.New("identity session adapter: auth session registry not initialized"))
 	}
 	return a.svc.IsSessionActive(ctx, userID, sessionID)
 }
 
 func (a *identitySessionAdapter) LockActiveSessionForShare(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
 	if a.svc == nil {
-		return false, apperr.Internal(errors.New("identity session adapter: auth service not initialized"))
+		return false, apperr.Internal(errors.New("identity session adapter: auth session registry not initialized"))
 	}
 	return a.svc.LockActiveSessionForShare(ctx, userID, sessionID)
 }
 
 func (a *identitySessionAdapter) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
 	if a.svc == nil {
-		return 0, apperr.Internal(errors.New("identity session adapter: auth service not initialized"))
+		return 0, apperr.Internal(errors.New("identity session adapter: auth session registry not initialized"))
 	}
 	return a.svc.RevokeOtherUserSessions(ctx, userID, keepSessionID)
 }
 
-// identityFilesAdapter bridges files.Service into identity.AvatarFileManager using late binding.
+// identityFilesAdapter bridges files.AvatarGateway into identity.AvatarFileManager.
+// AvatarGateway has no identity dependency, so it is constructed first and never backfilled.
 type identityFilesAdapter struct {
-	svc *files.Service
+	svc *files.AvatarGateway
 }
 
 var _ identity.AvatarFileManager = (*identityFilesAdapter)(nil)
 
 func (a *identityFilesAdapter) ValidateAndLockAvatarFile(ctx context.Context, fileID, ownerID uuid.UUID) error {
 	if a.svc == nil {
-		return apperr.Internal(errors.New("identity files adapter: files service not initialized"))
+		return apperr.Internal(errors.New("identity files adapter: files avatar gateway not initialized"))
 	}
 	return mapValidateAvatarFileErr(a.svc.ValidateAndLockAvatarFile(ctx, fileID, ownerID))
 }
@@ -263,24 +269,13 @@ func mapValidateAvatarFileErr(err error) error {
 
 func (a *identityFilesAdapter) SignAvatarURL(ctx context.Context, fileID uuid.UUID) (string, error) {
 	if a.svc == nil {
-		return "", apperr.Internal(errors.New("identity files adapter: files service not initialized"))
+		return "", apperr.Internal(errors.New("identity files adapter: files avatar gateway not initialized"))
 	}
 	return a.svc.SignAvatarURL(ctx, fileID)
 }
 
-// authAvatarSignerAdapter bridges files.Service into auth.AvatarURLSigner.
-type authAvatarSignerAdapter struct {
-	svc *files.Service
-}
-
-var _ auth.AvatarURLSigner = (*authAvatarSignerAdapter)(nil)
-
-func (a *authAvatarSignerAdapter) SignAvatarURL(ctx context.Context, fileID uuid.UUID) (string, error) {
-	if a.svc == nil {
-		return "", apperr.Internal(errors.New("auth avatar signer adapter: files service not initialized"))
-	}
-	return a.svc.SignAvatarURL(ctx, fileID)
-}
+// files.AvatarGateway satisfies auth.AvatarURLSigner directly; no adapter is needed.
+var _ auth.AvatarURLSigner = (*files.AvatarGateway)(nil)
 
 // filesActorAdapter bridges identity.Service into files.ActorResolver.
 type filesActorAdapter struct {

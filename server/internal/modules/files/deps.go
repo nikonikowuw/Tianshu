@@ -29,6 +29,7 @@ type ServiceDeps struct {
 	Tx        TxRunner
 	Actors    ActorResolver
 	AvatarRef AvatarRefChecker
+	Avatars   *AvatarGateway // shared avatar gateway; nil builds one from the Service's own store and config
 	Audit     auditlog.Recorder
 	Log       *slog.Logger
 }

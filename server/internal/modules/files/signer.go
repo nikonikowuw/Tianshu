@@ -6,10 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"tianshu/internal/shared/apperr"
 )
 
 const (
@@ -97,4 +100,38 @@ func (s *urlSigner) computeMAC(encodedPayload string) []byte {
 	mac := hmac.New(sha256.New, s.key)
 	_, _ = mac.Write([]byte(encodedPayload))
 	return mac.Sum(nil)
+}
+
+// signedURLIssuer turns a ready file record into a short-lived signed URL path. It is shared by
+// Service and AvatarGateway so signing rules (disposition, TTL, path prefix) have one implementation.
+type signedURLIssuer struct {
+	signer     *urlSigner
+	ttl        time.Duration
+	pathPrefix string
+}
+
+func newSignedURLIssuer(cfg ServiceConfig) signedURLIssuer {
+	ttl := cfg.SignedURLTTL
+	if ttl <= 0 {
+		ttl = defaultSignedURLTTL
+	}
+	return signedURLIssuer{
+		signer:     newURLSigner(cfg.SignedURLSecret),
+		ttl:        ttl,
+		pathPrefix: normalizeSignedURLPathPrefix(cfg.SignedURLPathPrefix),
+	}
+}
+
+// issue signs rec with the effective disposition derived from its MIME type and the requested one.
+func (i signedURLIssuer) issue(rec File, requestedDisposition string, now time.Time) (SignedURLResult, error) {
+	effective := effectiveDisposition(rec.MIMEType, requestedDisposition)
+	expiresAt := now.UTC().Add(i.ttl)
+	token, err := i.signer.Sign(rec.ID, effective, expiresAt)
+	if err != nil {
+		return SignedURLResult{}, apperr.Internal(fmt.Errorf("sign file url: %w", err))
+	}
+	return SignedURLResult{
+		URL:       i.pathPrefix + token,
+		ExpiresAt: expiresAt,
+	}, nil
 }

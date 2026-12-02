@@ -18,7 +18,7 @@
     │   ├── app.go                   # 初始化底座、注册各模块 locales、统一模块编排与生命周期
     │   ├── adapters.go              # 跨模块薄适配器（含编译期接口断言与错误映射）
     │   ├── routes.go                # 统一管理 /api/v1 前缀、鉴权路由组、模块路由挂载与 SPA NoRoute
-    │   └── arch_test.go             # AST 架构守卫：包依赖方向、扁平模块布局、store/pgx 封装与 embed 白名单
+    │   └── arch_test.go             # AST 架构守卫：包依赖方向、扁平模块布局、store/pgx 封装、embed 白名单与适配器禁止回填
     ├── webui/                       # 前端静态资源嵌入与 SPA fallback
     │   ├── webui.go                 # //go:embed all:dist + http.Handler
     │   └── dist/                    # 构建期由 web/dist 复制；提交 .gitkeep 占位，不提交构建产物
@@ -69,12 +69,14 @@
 - 依赖声明固定写在 `<A>/deps.go` 中作为消费方窄接口：
   - 横切通用契约优先复用 `internal/shared/*`（如 `auditlog.Recorder` / `auditlog.Entry` / `auditlog.RequestMeta`、`authctx.Identity`），`internal/app` 可直接注入 `audit.Service` 等通用实现，避免重复包装适配器。
   - 接口方法涉及 `<B>` 领域结构体数据时，在 `<A>/deps.go` 定义 `<A>` 所需的精简结构体，并在 `internal/app/adapters.go` 中编写薄适配器完成 `<B>` 模型到 `<A>` 结构的转换。
+- 模块间**运行时对象图必须为 DAG**：`internal/app` 按拓扑序构造各组件，适配器在构造时即持有非 nil 依赖，**禁止构造后回填**（如 `adapter.svc = xxxSvc`，由 `arch_test.go` 的 `TestAppNoAdapterBackfill` 守卫）。
+- 出现双向需求时，由被依赖方把**不依赖对方的下层能力**在同包内拆为独立导出组件（文件 `service_<sub>.go`，只依赖本模块 store 等底层能力），先于消费方构造并注入；本模块 `Service` 经 `ServiceDeps` 接收同一实例（nil 时基于自身 store 回落构造）并委托调用。现有实例：`auth.SessionRegistry`（会话吊销/活跃校验/`FOR SHARE` 锁，供 identity 与 auth.Service 共享）、`files.AvatarGateway`（头像校验加锁与短时签名 URL，供 identity 与 auth 共享）。不使用事件或延迟注册回调掩盖环。
 
 ### 模块内调用链与可见性
 
 - 严格单向调用：`router.go` → `handler.go` → `service.go` → `store.go` → `internal/dbgen`。
-- **必须导出**：`Service`、`NewService`、`Handler`、`NewHandler`、`LocalesFS`、`RegisterRoutes`（如需公开接口则另增 `RegisterPublicRoutes`）、供 `app` 适配或测试引用的领域模型、错误码与 `deps.go` 中的消费方窄接口/局部结构（用于 `ServiceDeps` 注入与 `internal/app/adapters.go` 编译期接口断言）。
-- **必须私有（小写）**：`store` 结构体及 `newStore`（仅在 `NewService` 内部实例化）、`request.go`/`response.go` 结构体、`handler.go` 中的具体接口方法。
+- **必须导出**：`Service`、`NewService`、`Handler`、`NewHandler`、`LocalesFS`、`RegisterRoutes`（如需公开接口则另增 `RegisterPublicRoutes`）、按上文拆出的导出下层组件及其构造函数（如 `SessionRegistry` / `NewSessionRegistry`、`AvatarGateway` / `NewAvatarGateway`）、供 `app` 适配或测试引用的领域模型、错误码与 `deps.go` 中的消费方窄接口/局部结构（用于 `ServiceDeps` 注入与 `internal/app/adapters.go` 编译期接口断言）。
+- **必须私有（小写）**：`store` 结构体及 `newStore`（仅在 `NewService` 或按上文拆出的导出下层组件构造函数如 `NewSessionRegistry` / `NewAvatarGateway` 内部实例化）、`request.go`/`response.go` 结构体、`handler.go` 中的具体接口方法。
 
 ## 3. 运行时收口契约
 

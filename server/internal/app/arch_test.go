@@ -370,3 +370,65 @@ func TestAppAPINotFoundReturnsJSON(t *testing.T) {
 		}
 	})
 }
+
+// TestAppNoAdapterBackfill forbids late-binding cross-module adapters in internal/app production code
+// (e.g. `adapter.svc = authSvc` after construction). The runtime object graph must be a DAG built in
+// topological order; see .trellis/spec/backend/architecture.md §2 "跨模块协作方式".
+func TestAppNoAdapterBackfill(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read internal/app: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fileAST, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, pos := range findAdapterBackfills(fset, fileAST) {
+			t.Errorf("%s: adapter dependency backfilled after construction; split a store-only capability "+
+				"(e.g. auth.SessionRegistry / files.AvatarGateway) and construct it first instead", pos)
+		}
+	}
+}
+
+func TestFindAdapterBackfillsDetectsViolation(t *testing.T) {
+	const src = `package app
+func wire() {
+	adapter := &identitySessionAdapter{}
+	adapter.svc = nil
+	ok := &identitySessionAdapter{svc: nil}
+	_ = ok
+}`
+	fset := token.NewFileSet()
+	fileAST, err := parser.ParseFile(fset, "fixture.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	if got := findAdapterBackfills(fset, fileAST); len(got) != 1 {
+		t.Fatalf("findAdapterBackfills() = %v, want exactly 1 violation", got)
+	}
+}
+
+// findAdapterBackfills reports assignments of the form `<expr>.svc = ...`, the field every
+// internal/app adapter uses to hold its wrapped module service.
+func findAdapterBackfills(fset *token.FileSet, fileAST *ast.File) []token.Position {
+	var out []token.Position
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range assign.Lhs {
+			if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "svc" {
+				out = append(out, fset.Position(assign.Pos()))
+			}
+		}
+		return true
+	})
+	return out
+}

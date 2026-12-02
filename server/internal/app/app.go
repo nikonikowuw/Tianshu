@@ -216,13 +216,18 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		}
 	}
 
-	identitySessionMgr := &identitySessionAdapter{}
-	identityFiles := &identityFilesAdapter{}
+	// Store-only capabilities with no identity dependency are built first so the runtime
+	// object graph stays acyclic: every adapter receives a non-nil dependency at construction
+	// and is never backfilled (guarded by TestAppNoAdapterBackfill).
+	sessionRegistry := auth.NewSessionRegistry(a.db)
+	filesCfg := a.filesServiceConfig()
+	avatarGateway := files.NewAvatarGateway(a.db, filesCfg)
+
 	identitySvc := identity.NewService(a.db, a.hasher, identity.ServiceDeps{
 		Tx:       a.tx,
 		Roles:    &identityAccessAdapter{svc: accessSvc},
-		Sessions: identitySessionMgr,
-		Files:    identityFiles,
+		Sessions: &identitySessionAdapter{svc: sessionRegistry},
+		Files:    &identityFilesAdapter{svc: avatarGateway},
 		Audit:    auditSvc,
 		Log:      a.log,
 	})
@@ -240,33 +245,19 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		}
 	}
 
-	signedURLSecret := strings.TrimSpace(a.cfg.Storage.SignedURLSecret)
-	if signedURLSecret == "" {
-		// Empty falls back to the JWT secret so existing deployments keep working;
-		// production clusters should set a dedicated secret for independent rotation.
-		signedURLSecret = a.cfg.Auth.JWTSecret
-	}
 	filesSvc := files.NewService(
 		a.db,
 		a.storage,
-		files.ServiceConfig{
-			MaxFileSizeBytes:    a.cfg.Storage.MaxFileSizeBytes,
-			MaxAvatarSizeBytes:  a.cfg.Storage.MaxAvatarSizeBytes,
-			UploadRateLimit:     a.cfg.Storage.UploadRateLimit,
-			AllowedMIMETypes:    a.cfg.Storage.AllowedMIMETypes,
-			SignedURLSecret:     signedURLSecret,
-			SignedURLTTL:        a.cfg.Storage.SignedURLTTL,
-			SignedURLPathPrefix: apiV1Prefix + "/files/signed/",
-		},
+		filesCfg,
 		files.ServiceDeps{
 			Tx:        a.tx,
 			Actors:    &filesActorAdapter{svc: identitySvc},
 			AvatarRef: &filesAvatarRefAdapter{svc: identitySvc},
+			Avatars:   avatarGateway,
 			Audit:     auditSvc,
 			Log:       a.log,
 		},
 	)
-	identityFiles.svc = filesSvc
 
 	authSvc := auth.NewService(
 		a.cfg.Auth,
@@ -274,16 +265,16 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		auth.ServiceDeps{
 			Identity:     &authIdentityAdapter{svc: identitySvc},
 			Access:       &authAccessAdapter{svc: accessSvc},
+			Sessions:     sessionRegistry,
 			Hasher:       a.hasher,
 			JWT:          a.jwt,
 			Tx:           a.tx,
 			Cache:        a.cache,
 			Audit:        auditSvc,
-			AvatarSigner: &authAvatarSignerAdapter{svc: filesSvc},
+			AvatarSigner: avatarGateway,
 			Log:          a.log,
 		},
 	)
-	identitySessionMgr.svc = authSvc
 
 	var authAllowedOrigins []string
 	if a.cfg.CORS.Enabled {
@@ -309,6 +300,26 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 	a.authHandler = auth.NewHandler(authSvc, authAllowedOrigins, apiV1Prefix+"/auth")
 	a.dashboardHandler = dashboard.NewHandler(dashboardSvc)
 	return nil
+}
+
+// filesServiceConfig assembles files.ServiceConfig once so files.Service and files.AvatarGateway
+// always sign URLs with identical secret, TTL, and path prefix.
+func (a *App) filesServiceConfig() files.ServiceConfig {
+	signedURLSecret := strings.TrimSpace(a.cfg.Storage.SignedURLSecret)
+	if signedURLSecret == "" {
+		// Empty falls back to the JWT secret so existing deployments keep working;
+		// production clusters should set a dedicated secret for independent rotation.
+		signedURLSecret = a.cfg.Auth.JWTSecret
+	}
+	return files.ServiceConfig{
+		MaxFileSizeBytes:    a.cfg.Storage.MaxFileSizeBytes,
+		MaxAvatarSizeBytes:  a.cfg.Storage.MaxAvatarSizeBytes,
+		UploadRateLimit:     a.cfg.Storage.UploadRateLimit,
+		AllowedMIMETypes:    a.cfg.Storage.AllowedMIMETypes,
+		SignedURLSecret:     signedURLSecret,
+		SignedURLTTL:        a.cfg.Storage.SignedURLTTL,
+		SignedURLPathPrefix: apiV1Prefix + "/files/signed/",
+	}
 }
 
 // Run starts the HTTP server and blocks until ctx is canceled or a fatal serve error occurs.

@@ -148,6 +148,7 @@ type refreshOutcome struct {
 type Service struct {
 	cfg            config.AuthConfig
 	store          store
+	sessions       *SessionRegistry
 	identity       IdentityProvider
 	access         AccessProvider
 	hasher         PasswordVerifier
@@ -179,9 +180,14 @@ func newServiceWithStore(cfg config.AuthConfig, s store, deps ServiceDeps) *Serv
 	if cfg.RefreshTokenTTL <= 0 {
 		cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 	}
+	sessions := deps.Sessions
+	if sessions == nil {
+		sessions = newSessionRegistryWithStore(s)
+	}
 	return &Service{
 		cfg:            cfg,
 		store:          s,
+		sessions:       sessions,
 		identity:       deps.Identity,
 		access:         deps.Access,
 		hasher:         deps.Hasher,
@@ -823,13 +829,7 @@ func wrapAppErr(err error) error {
 
 // RevokeAllUserSessions revokes every active session of userID and participates in the caller's tx via ctx.
 func (s *Service) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error {
-	if err := acquireUserSessionLock(ctx, userID); err != nil {
-		return err
-	}
-	if err := s.store.RevokeAllUserSessions(ctx, userID); err != nil {
-		return apperr.Internal(fmt.Errorf("revoke all user sessions for %s: %w", userID, err))
-	}
-	return nil
+	return s.sessions.RevokeAllUserSessions(ctx, userID)
 }
 
 // listActiveUserSessions returns non-revoked, non-expired sessions owned by userID.
@@ -846,71 +846,37 @@ func (s *Service) listActiveUserSessions(ctx context.Context, userID uuid.UUID) 
 
 // IsSessionActive reports whether sessionID belongs to userID and is neither revoked nor expired.
 func (s *Service) IsSessionActive(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	if userID == uuid.Nil || sessionID == uuid.Nil {
-		return false, nil
-	}
-	active, err := s.store.IsUserSessionActive(ctx, userID, sessionID)
-	if err != nil {
-		return false, apperr.Internal(fmt.Errorf("check active session %s for %s: %w", sessionID, userID, err))
-	}
-	return active, nil
+	return s.sessions.IsSessionActive(ctx, userID, sessionID)
 }
 
 // LockActiveSessionForShare locks sessionID FOR SHARE within an active transaction and reports whether it is active.
 func (s *Service) LockActiveSessionForShare(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	if userID == uuid.Nil || sessionID == uuid.Nil {
-		return false, nil
-	}
-	if err := acquireUserSessionLock(ctx, userID); err != nil {
-		return false, err
-	}
-	return s.lockActiveSessionForShareUnlocked(ctx, userID, sessionID)
+	return s.sessions.LockActiveSessionForShare(ctx, userID, sessionID)
 }
 
 // lockActiveSessionForShareUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
 func (s *Service) lockActiveSessionForShareUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	if userID == uuid.Nil || sessionID == uuid.Nil {
-		return false, nil
-	}
-	active, err := s.store.LockActiveUserSessionForShare(ctx, userID, sessionID)
-	if err != nil {
-		return false, apperr.Internal(fmt.Errorf("lock active session %s for %s: %w", sessionID, userID, err))
-	}
-	return active, nil
+	return s.sessions.lockActiveSessionForShareUnlocked(ctx, userID, sessionID)
 }
 
 // revokeUserSession revokes a single active session owned by userID and reports whether a row was revoked.
 func (s *Service) revokeUserSession(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	if err := acquireUserSessionLock(ctx, userID); err != nil {
-		return false, err
-	}
-	return s.revokeUserSessionUnlocked(ctx, userID, sessionID)
+	return s.sessions.revokeUserSession(ctx, userID, sessionID)
 }
 
 // revokeUserSessionUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
 func (s *Service) revokeUserSessionUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	revoked, err := s.store.RevokeUserSessionByID(ctx, userID, sessionID)
-	if err != nil {
-		return false, apperr.Internal(fmt.Errorf("revoke session %s for %s: %w", sessionID, userID, err))
-	}
-	return revoked, nil
+	return s.sessions.revokeUserSessionUnlocked(ctx, userID, sessionID)
 }
 
 // RevokeOtherUserSessions revokes all active sessions owned by userID except keepSessionID.
 func (s *Service) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
-	if err := acquireUserSessionLock(ctx, userID); err != nil {
-		return 0, err
-	}
-	return s.revokeOtherUserSessionsUnlocked(ctx, userID, keepSessionID)
+	return s.sessions.RevokeOtherUserSessions(ctx, userID, keepSessionID)
 }
 
 // revokeOtherUserSessionsUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
 func (s *Service) revokeOtherUserSessionsUnlocked(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
-	revoked, err := s.store.RevokeOtherUserSessions(ctx, userID, keepSessionID)
-	if err != nil {
-		return 0, apperr.Internal(fmt.Errorf("revoke other sessions for %s: %w", userID, err))
-	}
-	return revoked, nil
+	return s.sessions.revokeOtherUserSessionsUnlocked(ctx, userID, keepSessionID)
 }
 
 // PurgeExpiredSessions deletes refresh token history and user sessions that expired earlier than retention ago.
