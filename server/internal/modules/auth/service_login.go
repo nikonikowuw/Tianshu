@@ -42,11 +42,15 @@ func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, err
 	}
 
 	preKeys := preLookupFailKeys(input.ClientIP, identifier)
-	if retryAfter := s.checkLoginCooldownByKeys(ctx, preKeys); retryAfter > 0 {
+	retryAfter := s.checkLoginCooldownByKeys(ctx, s.cache, preKeys)
+	if s.probes != s.cache {
+		retryAfter = max(retryAfter, s.checkLoginCooldownByKeys(ctx, s.probes, preKeys))
+	}
+	if retryAfter > 0 {
 		s.recordLoginFailureAudit(ctx, nil, identifier, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
 		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
 	}
-	if retryAfter := s.identRateLim.Peek("ident:"+identifier, s.now().UTC()); retryAfter > 0 {
+	if retryAfter := s.peekAccountRate(ctx, s.probes, "ident:"+identifier); retryAfter > 0 {
 		s.recordLoginFailureAudit(ctx, nil, identifier, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
 		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
 	}
@@ -54,12 +58,12 @@ func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, err
 	creds, err := s.identity.GetAuthCredentials(ctx, identifier)
 	if err != nil {
 		if appErr, ok := apperr.As(err); ok && appErr.Status == http.StatusNotFound {
-			if allowed, retryAfter := s.identRateLim.Allow("ident:"+identifier, s.now().UTC()); !allowed {
+			if allowed, retryAfter := s.allowAccountRate(ctx, s.probes, "ident:"+identifier); !allowed {
 				s.recordLoginFailureAudit(ctx, nil, identifier, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
 				return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
 			}
 			s.hasher.VerifyDummy(input.Password)
-			s.recordLoginFailureByKeys(ctx, preKeys)
+			s.recordLoginFailureByKeys(ctx, s.probes, preKeys)
 			s.recordLoginFailureAudit(ctx, nil, identifier, input, "invalid_credentials", nil)
 			return LoginResult{}, invalidCredentialsError()
 		}
@@ -67,11 +71,11 @@ func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, err
 	}
 
 	canonKeys := canonicalFailKeys(input.ClientIP, identifier, creds.User)
-	if retryAfter := s.checkLoginCooldownByKeys(ctx, canonKeys); retryAfter > 0 {
+	if retryAfter := s.checkLoginCooldownByKeys(ctx, s.cache, canonKeys); retryAfter > 0 {
 		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
 		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
 	}
-	if allowed, retryAfter := s.userRateLim.Allow("uid:"+creds.User.ID.String(), s.now().UTC()); !allowed {
+	if allowed, retryAfter := s.allowAccountRate(ctx, s.cache, "uid:"+creds.User.ID.String()); !allowed {
 		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
 		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
 	}
@@ -83,7 +87,7 @@ func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, err
 		return LoginResult{}, invalidCredentialsError()
 	}
 	if !matched {
-		s.recordLoginFailureByKeys(ctx, canonKeys)
+		s.recordLoginFailureByKeys(ctx, s.cache, canonKeys)
 		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "invalid_credentials", nil)
 		return LoginResult{}, invalidCredentialsError()
 	}

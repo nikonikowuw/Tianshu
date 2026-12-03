@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
 )
@@ -17,16 +18,27 @@ type Handler struct {
 	service        *Service
 	allowedOrigins []string
 	cookiePath     string
+	limiter        *httpserver.RateLimiter
+}
+
+// HandlerOptions configures optional auth HTTP transport behavior.
+type HandlerOptions struct {
+	// RateLimiter backs per-IP login/refresh/logout limits; nil uses private in-process counters.
+	RateLimiter *httpserver.RateLimiter
 }
 
 // NewHandler creates an auth Handler. cookiePath is the injected cookie Path (e.g. /api/v1/auth)
 // so the handler never hard-codes the API version prefix owned by internal/app.
-func NewHandler(service *Service, allowedOrigins []string, cookiePath string) *Handler {
-	return &Handler{
+func NewHandler(service *Service, allowedOrigins []string, cookiePath string, opts ...HandlerOptions) *Handler {
+	h := &Handler{
 		service:        service,
 		allowedOrigins: slices.Clone(allowedOrigins),
 		cookiePath:     cookiePath,
 	}
+	if len(opts) > 0 {
+		h.limiter = opts[0].RateLimiter
+	}
+	return h
 }
 
 // shouldClearRefreshCookie reports whether a failed refresh should drop the client's refresh cookie.

@@ -28,7 +28,8 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 	rg.PATCH("/users/:id", ensurePermGuard(perms.RequireUpdate), h.updateUser)
 	rg.DELETE("/users/:id", ensurePermGuard(perms.RequireDelete), h.deleteUser)
 
-	passwordRateLimit := httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+	passwordRateLimit := h.limiter.Middleware(httpserver.RateLimitConfig{
+		Name:   "profile-password",
 		Limit:  h.passwordChangeRateLimit,
 		Window: time.Minute,
 		KeyFunc: func(c *gin.Context) string {

@@ -77,12 +77,18 @@ type DatabaseConfig struct {
 	MaxConnLifetime time.Duration `koanf:"max_conn_lifetime"`
 }
 
-// CacheConfig defines the cache backend (memory default or redis).
+// CacheConfig selects the cross-request state store (permission cache, rate limits, login cooldown).
+// "memory" (default) keeps a single instance free of external dependencies; "redis" shares that state
+// so multiple instances can run behind a load balancer. Switching needs no code changes, e.g.
+// TIANSHU_CACHE__DRIVER=redis TIANSHU_CACHE__REDIS_ADDR=redis:6379.
 type CacheConfig struct {
-	Driver        string `koanf:"driver"`
-	RedisAddr     string `koanf:"redis_addr"`
-	RedisPassword string `koanf:"redis_password"`
-	RedisDB       int    `koanf:"redis_db"`
+	Driver         string `koanf:"driver"`
+	RedisAddr      string `koanf:"redis_addr"`
+	RedisUsername  string `koanf:"redis_username"`
+	RedisPassword  string `koanf:"redis_password"`
+	RedisDB        int    `koanf:"redis_db"`
+	RedisKeyPrefix string `koanf:"redis_key_prefix"`
+	RedisTLS       bool   `koanf:"redis_tls"`
 }
 
 // StorageConfig defines object storage driver, size limits, MIME extensions, and S3 settings.
@@ -181,7 +187,9 @@ func Default() Config {
 			MaxConnLifetime: 30 * time.Minute,
 		},
 		Cache: CacheConfig{
-			Driver: "memory",
+			Driver:         "memory",
+			RedisAddr:      "localhost:6379",
+			RedisKeyPrefix: "tianshu:",
 		},
 		Storage: StorageConfig{
 			Driver:             "local",
@@ -431,8 +439,21 @@ func (c Config) validateCache() error {
 	switch driver {
 	case "", "memory":
 		return nil
+	case "redis":
+		if strings.TrimSpace(c.Cache.RedisAddr) == "" {
+			return errors.New("cache.redis_addr is required when cache.driver is redis")
+		}
+		if c.Cache.RedisDB < 0 {
+			return fmt.Errorf("cache.redis_db must be >= 0, got %d", c.Cache.RedisDB)
+		}
+		// Redis holds the permission cache and brute-force counters: unauthenticated write access
+		// would allow privilege escalation, so production requires a strong password.
+		if c.IsProduction() && isWeakDBPassword(c.Cache.RedisPassword) {
+			return errors.New("cache.redis_password must be a strong non-default password in production")
+		}
+		return nil
 	default:
-		return fmt.Errorf("invalid cache.driver %q (only memory is currently supported)", c.Cache.Driver)
+		return fmt.Errorf("invalid cache.driver %q (supported: memory, redis)", c.Cache.Driver)
 	}
 }
 

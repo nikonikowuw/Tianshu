@@ -30,10 +30,19 @@ min_conns = 2
 max_conn_lifetime = "30m"
 
 [cache]
+# Cross-request shared state: permission cache, rate limits, login cooldown.
+#   memory: in-process, zero dependencies, single instance only (default).
+#   redis : shared across instances; required to run more than one replica.
+# One-switch via env: TIANSHU_CACHE__DRIVER=redis TIANSHU_CACHE__REDIS_ADDR=redis:6379
+# Production redis requires a strong redis_password. Single node / Sentinel endpoint only (no Cluster).
+# Prefer a dedicated Redis or `maxmemory-policy noeviction` so security counters are never evicted.
 driver = "memory" # memory | redis
 redis_addr = "localhost:6379"
+redis_username = "" # Redis 6+ ACL user (optional)
 redis_password = ""
 redis_db = 0
+redis_key_prefix = "tianshu:" # namespace when sharing one Redis with other apps
+redis_tls = false # true for managed Redis requiring TLS
 
 [storage]
 driver = "local" # local | s3

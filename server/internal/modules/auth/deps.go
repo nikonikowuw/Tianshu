@@ -62,13 +62,15 @@ type AvatarURLSigner interface {
 
 // ServiceDeps groups external collaborators injected into auth.Service at construction time.
 type ServiceDeps struct {
-	Identity     IdentityProvider
-	Access       AccessProvider
-	Sessions     *SessionRegistry // shared session registry; nil builds one from the Service's own store
-	Hasher       PasswordVerifier
-	JWT          *security.JWTManager
-	Tx           TxRunner
-	Cache        cache.Cache
+	Identity IdentityProvider
+	Access   AccessProvider
+	Sessions *SessionRegistry // shared session registry; nil builds one from the Service's own store
+	Hasher   PasswordVerifier
+	JWT      *security.JWTManager
+	Tx       TxRunner
+	Cache    cache.Cache
+	// ProbeCache counts logins with unknown identifiers; keep it separate from Cache in memory mode.
+	ProbeCache   cache.Cache
 	Audit        auditlog.Recorder
 	AvatarSigner AvatarURLSigner
 	Log          *slog.Logger

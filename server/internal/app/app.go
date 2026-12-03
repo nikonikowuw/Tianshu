@@ -44,7 +44,8 @@ type App struct {
 	jwt              *security.JWTManager
 	db               *pgxpool.Pool
 	tx               *database.TxManager
-	cache            cache.Cache
+	caches           cacheStores
+	rateLimiter      *httpserver.RateLimiter
 	storage          *storage.Registry
 	access           *access.Service
 	accessHandler    *access.Handler
@@ -103,13 +104,18 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 		tx = database.NewTxManager(pool)
 	}
 
-	memCache := cache.NewMemory()
+	caches, err := initCache(ctx, cfg.Cache, log)
+	if err != nil {
+		closeInitResources(pool, cacheStores{}, nil)
+		return nil, err
+	}
 
 	storeReg, err := initStorage(ctx, cfg.Storage, log)
 	if err != nil {
-		closeInitResources(pool, memCache, nil)
+		closeInitResources(pool, caches, nil)
 		return nil, err
 	}
+	warnMultiInstanceTopology(cfg, log)
 
 	engine, err := httpserver.NewEngine(httpserver.Options{
 		Env:                cfg.App.Env,
@@ -120,28 +126,29 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 		RedactPathPrefixes: []string{apiV1Prefix + "/files/signed/"},
 	})
 	if err != nil {
-		closeInitResources(pool, memCache, storeReg)
+		closeInitResources(pool, caches, storeReg)
 		return nil, fmt.Errorf("init http engine: %w", err)
 	}
 
 	application := &App{
-		cfg:     cfg,
-		log:     log,
-		i18n:    bundle,
-		hasher:  hasher,
-		jwt:     jwtMgr,
-		db:      pool,
-		tx:      tx,
-		cache:   memCache,
-		storage: storeReg,
-		engine:  engine,
+		cfg:         cfg,
+		log:         log,
+		i18n:        bundle,
+		hasher:      hasher,
+		jwt:         jwtMgr,
+		db:          pool,
+		tx:          tx,
+		caches:      caches,
+		rateLimiter: httpserver.NewRateLimiter(caches.throttle, log),
+		storage:     storeReg,
+		engine:      engine,
 	}
 	if pool != nil {
 		if err := application.initModules(ctx, moduleInitOptions{
 			syncAccessCatalog: true,
 			bootstrapAdmin:    true,
 		}); err != nil {
-			closeInitResources(pool, memCache, storeReg)
+			closeInitResources(pool, caches, storeReg)
 			return nil, err
 		}
 	}
@@ -205,7 +212,7 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 
 	accessSvc := access.NewService(a.db, access.ServiceDeps{
 		Tx:    a.tx,
-		Cache: a.cache,
+		Cache: a.caches.data,
 		I18n:  a.i18n,
 		Audit: auditSvc,
 		Log:   a.log,
@@ -269,7 +276,8 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 			Hasher:       a.hasher,
 			JWT:          a.jwt,
 			Tx:           a.tx,
-			Cache:        a.cache,
+			Cache:        a.caches.throttle,
+			ProbeCache:   a.caches.probes,
 			Audit:        auditSvc,
 			AvatarSigner: avatarGateway,
 			Log:          a.log,
@@ -290,14 +298,18 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 	a.identity = identitySvc
 	a.identityHandler = identity.NewHandler(identitySvc, a.i18n, identity.HandlerOptions{
 		PasswordChangeRateLimit: a.cfg.Server.PasswordChangeRateLimit,
+		RateLimiter:             a.rateLimiter,
 	})
 	a.setupHandler = setup.NewHandler(setupSvc, setup.HandlerOptions{
 		InitRateLimit: a.cfg.Server.SetupRateLimit,
+		RateLimiter:   a.rateLimiter,
 	})
 	a.files = filesSvc
-	a.filesHandler = files.NewHandler(filesSvc)
+	a.filesHandler = files.NewHandler(filesSvc, files.HandlerOptions{RateLimiter: a.rateLimiter})
 	a.auth = authSvc
-	a.authHandler = auth.NewHandler(authSvc, authAllowedOrigins, apiV1Prefix+"/auth")
+	a.authHandler = auth.NewHandler(authSvc, authAllowedOrigins, apiV1Prefix+"/auth", auth.HandlerOptions{
+		RateLimiter: a.rateLimiter,
+	})
 	a.dashboardHandler = dashboard.NewHandler(dashboardSvc)
 	return nil
 }
@@ -427,12 +439,40 @@ func runPeriodicJanitor(
 	}
 }
 
+// Session-level advisory lock keys that elect a single runner per janitor across instances.
+const (
+	auditJanitorLockKey   = int64(0x7469616e73687510)
+	filesJanitorLockKey   = int64(0x7469616e73687511)
+	sessionJanitorLockKey = int64(0x7469616e73687512)
+)
+
+// exclusiveJanitor wraps task so each tick runs on at most one instance: the instance that wins the
+// PostgreSQL advisory lock runs the batch, the others skip until the next tick.
+func (a *App) exclusiveJanitor(name string, lockKey int64, task func(ctx context.Context)) func(ctx context.Context) {
+	return func(ctx context.Context) {
+		if a.db == nil {
+			task(ctx)
+			return
+		}
+		ran, err := database.RunExclusive(ctx, a.db, lockKey, func(lockedCtx context.Context) error {
+			task(lockedCtx)
+			return nil
+		})
+		switch {
+		case err != nil && !errors.Is(err, context.Canceled):
+			a.log.Warn("janitor leader election failed", "janitor", name, "error", err)
+		case err == nil && !ran:
+			a.log.Debug("janitor tick skipped; another instance holds the lock", "janitor", name)
+		}
+	}
+}
+
 func (a *App) runAuditRetentionJanitor(ctx context.Context) {
 	const (
 		initialDelay    = 2 * time.Minute
 		janitorInterval = 24 * time.Hour
 	)
-	runPeriodicJanitor(ctx, initialDelay, janitorInterval, func(parentCtx context.Context) {
+	runPeriodicJanitor(ctx, initialDelay, janitorInterval, a.exclusiveJanitor("audit retention", auditJanitorLockKey, func(parentCtx context.Context) {
 		purgeCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 
@@ -442,7 +482,7 @@ func (a *App) runAuditRetentionJanitor(ctx context.Context) {
 		} else if deleted > 0 {
 			a.log.Info("audit retention cleanup completed", "deleted", deleted, "retention_days", a.cfg.Audit.RetentionDays)
 		}
-	})
+	}))
 }
 
 func (a *App) runFileOrphanJanitor(ctx context.Context) {
@@ -452,7 +492,7 @@ func (a *App) runFileOrphanJanitor(ctx context.Context) {
 		pendingTTL      = 15 * time.Minute
 		batchLimit      = int32(100)
 	)
-	runPeriodicJanitor(ctx, initialDelay, janitorInterval, func(parentCtx context.Context) {
+	runPeriodicJanitor(ctx, initialDelay, janitorInterval, a.exclusiveJanitor("file orphan", filesJanitorLockKey, func(parentCtx context.Context) {
 		cleanCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 
@@ -462,7 +502,7 @@ func (a *App) runFileOrphanJanitor(ctx context.Context) {
 		} else if cleaned > 0 {
 			a.log.Info("file orphan cleanup completed", "cleaned", cleaned)
 		}
-	})
+	}))
 }
 
 func (a *App) runSessionCleanupJanitor(ctx context.Context) {
@@ -471,7 +511,7 @@ func (a *App) runSessionCleanupJanitor(ctx context.Context) {
 		janitorInterval = 6 * time.Hour
 	)
 	retention := time.Duration(a.cfg.Auth.SessionRetentionDays) * 24 * time.Hour
-	runPeriodicJanitor(ctx, initialDelay, janitorInterval, func(parentCtx context.Context) {
+	runPeriodicJanitor(ctx, initialDelay, janitorInterval, a.exclusiveJanitor("session cleanup", sessionJanitorLockKey, func(parentCtx context.Context) {
 		cleanCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 
@@ -481,7 +521,7 @@ func (a *App) runSessionCleanupJanitor(ctx context.Context) {
 		} else if deleted > 0 {
 			a.log.Info("session cleanup completed", "deleted", deleted)
 		}
-	})
+	}))
 }
 
 // Close gracefully drains HTTP connections and releases platform resources.
@@ -505,10 +545,8 @@ func (a *App) closeResources() error {
 			errs = append(errs, fmt.Errorf("close storage: %w", err))
 		}
 	}
-	if a.cache != nil {
-		if err := a.cache.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close cache: %w", err))
-		}
+	if err := a.caches.close(); err != nil {
+		errs = append(errs, err)
 	}
 	if a.db != nil {
 		a.db.Close()
@@ -516,13 +554,11 @@ func (a *App) closeResources() error {
 	return errors.Join(errs...)
 }
 
-func closeInitResources(pool *pgxpool.Pool, cacheStore io.Closer, reg *storage.Registry) {
+func closeInitResources(pool *pgxpool.Pool, caches cacheStores, reg *storage.Registry) {
 	if reg != nil {
 		_ = reg.Close()
 	}
-	if cacheStore != nil {
-		_ = cacheStore.Close()
-	}
+	_ = caches.close()
 	if pool != nil {
 		pool.Close()
 	}
@@ -533,6 +569,75 @@ func closeStorageDrivers(drivers []storage.Storage) {
 		if closer, ok := d.(io.Closer); ok {
 			_ = closer.Close()
 		}
+	}
+}
+
+// cacheStores groups the cross-request stores by purpose. The memory driver backs each with its own
+// bounded instance so churn in one (bulk permission invalidations, identifier spraying) can never
+// LRU-evict live entries of another (real-account brute-force counters); the redis driver serves all
+// of them from one shared server so state spans every instance.
+type cacheStores struct {
+	data     cache.Cache // permission cache entries and their version counters
+	throttle cache.Cache // HTTP rate limits, login cooldowns, per-account login budgets
+	probes   cache.Cache // per-identifier counters for logins with unknown identifiers
+}
+
+// close releases every distinct store once.
+func (s cacheStores) close() error {
+	var errs []error
+	seen := make(map[cache.Cache]struct{}, 3)
+	for _, c := range []cache.Cache{s.probes, s.throttle, s.data} {
+		if c == nil {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		if err := c.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close cache: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// initCache builds the cross-request stores: in-process memory by default, Redis when
+// cache.driver=redis. Startup fails fast when Redis is unreachable so a wrong address is caught at
+// deploy time; runtime outages degrade instead (see routes.go).
+func initCache(ctx context.Context, cfg config.CacheConfig, log *slog.Logger) (cacheStores, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Driver)) {
+	case "", cache.DriverMemory:
+		return cacheStores{data: cache.NewMemory(), throttle: cache.NewMemory(), probes: cache.NewMemory()}, nil
+	case cache.DriverRedis:
+		store, err := cache.NewRedis(ctx, cache.RedisConfig{
+			Addr:      cfg.RedisAddr,
+			Username:  cfg.RedisUsername,
+			Password:  cfg.RedisPassword,
+			DB:        cfg.RedisDB,
+			KeyPrefix: cfg.RedisKeyPrefix,
+			TLS:       cfg.RedisTLS,
+		})
+		if err != nil {
+			return cacheStores{}, fmt.Errorf("init redis cache: %w", err)
+		}
+		if log != nil {
+			log.Info("shared redis cache enabled",
+				"addr", cfg.RedisAddr, "db", cfg.RedisDB, "key_prefix", cfg.RedisKeyPrefix, "tls", cfg.RedisTLS)
+		}
+		return cacheStores{data: store, throttle: store, probes: store}, nil
+	default:
+		return cacheStores{}, fmt.Errorf("unsupported cache driver %q", cfg.Driver)
+	}
+}
+
+// warnMultiInstanceTopology flags configurations that would break once more than one instance runs.
+func warnMultiInstanceTopology(cfg config.Config, log *slog.Logger) {
+	if log == nil || !strings.EqualFold(strings.TrimSpace(cfg.Cache.Driver), cache.DriverRedis) {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Storage.Driver), storage.DriverLocal) || cfg.Storage.Driver == "" {
+		log.Warn("cache.driver=redis enables multi-instance mode but storage.driver=local; " +
+			"mount storage.local_root on a volume shared by every instance or switch to s3")
 	}
 }
 

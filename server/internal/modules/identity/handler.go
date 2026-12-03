@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/shared/apperr"
 )
@@ -13,6 +14,8 @@ import (
 // HandlerOptions configures optional identity HTTP transport behavior.
 type HandlerOptions struct {
 	PasswordChangeRateLimit int
+	// RateLimiter backs the per-user password change limit; nil uses private in-process counters.
+	RateLimiter *httpserver.RateLimiter
 }
 
 // Handler exposes HTTP endpoints for user management and self-service profile settings.
@@ -20,18 +23,24 @@ type Handler struct {
 	service                 *Service
 	i18n                    *i18n.Bundle
 	passwordChangeRateLimit int
+	limiter                 *httpserver.RateLimiter
 }
 
 // NewHandler creates an identity Handler backed by service and i18n bundle.
 func NewHandler(service *Service, bundle *i18n.Bundle, opts ...HandlerOptions) *Handler {
 	limit := passwordChangeRateLimitPerMinute
-	if len(opts) > 0 && opts[0].PasswordChangeRateLimit > 0 {
-		limit = opts[0].PasswordChangeRateLimit
+	var limiter *httpserver.RateLimiter
+	if len(opts) > 0 {
+		if opts[0].PasswordChangeRateLimit > 0 {
+			limit = opts[0].PasswordChangeRateLimit
+		}
+		limiter = opts[0].RateLimiter
 	}
 	return &Handler{
 		service:                 service,
 		i18n:                    bundle,
 		passwordChangeRateLimit: limit,
+		limiter:                 limiter,
 	}
 }
 

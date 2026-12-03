@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 
 	"tianshu/internal/platform/config"
 )
@@ -253,7 +255,22 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) error 
 	sqlDB := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = sqlDB.Close() }()
 
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrationsFS)
+	// A PostgreSQL session advisory lock serializes concurrent instances that start with
+	// auto_migrate enabled, so only one applies pending migrations while the others wait.
+	// The lock is scoped to the target schema (where goose keeps its version table), so independent
+	// schemas in one database never block each other; waiters poll every second for up to 5 minutes.
+	var schema string
+	if err := pool.QueryRow(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+		return fmt.Errorf("resolve migration schema: %w", err)
+	}
+	locker, err := lock.NewPostgresSessionLocker(
+		lock.WithLockID(migrationLockID(schema)),
+		lock.WithLockTimeout(1, 300),
+	)
+	if err != nil {
+		return fmt.Errorf("init goose session locker: %w", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrationsFS, goose.WithSessionLocker(locker))
 	if err != nil {
 		return fmt.Errorf("init goose provider: %w", err)
 	}
@@ -261,4 +278,45 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) error 
 		return fmt.Errorf("apply database migrations: %w", err)
 	}
 	return nil
+}
+
+// migrationLockID derives a stable advisory lock key for schema's migrations.
+func migrationLockID(schema string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("tianshu:goose:" + schema))
+	// Clear the sign bit so migration keys never collide with negative per-user lock keys.
+	return int64(h.Sum64() &^ (uint64(1) << 63))
+}
+
+// RunExclusive runs fn only when this process obtains the session-level advisory lock key, so
+// periodic background jobs execute on exactly one instance at a time across a multi-instance
+// deployment. It returns ran=false without error when another holder owns the lock.
+// fn uses the regular pool; the lock lives on a dedicated connection released afterwards.
+func RunExclusive(ctx context.Context, pool *pgxpool.Pool, key int64, fn func(ctx context.Context) error) (bool, error) {
+	if pool == nil {
+		return false, errors.New("run exclusive: pool must not be nil")
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return false, fmt.Errorf("run exclusive: acquire connection: %w", err)
+	}
+	defer conn.Release()
+
+	var acquired bool
+	if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&acquired); err != nil {
+		return false, fmt.Errorf("run exclusive: try advisory lock %d: %w", key, err)
+	}
+	if !acquired {
+		return false, nil
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, unlockErr := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", key); unlockErr != nil {
+			// Closing the connection drops every session lock it holds, so a failed unlock can never
+			// leak the lock back into the pool.
+			_ = conn.Conn().Close(unlockCtx)
+		}
+	}()
+	return true, fn(ctx)
 }

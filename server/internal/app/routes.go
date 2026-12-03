@@ -30,7 +30,17 @@ func (a *App) registerRoutes() {
 			return a.db.Ping(pingCtx)
 		}
 	}
-	httpserver.RegisterHealthRoutes(a.engine, checks)
+	// Redis is advisory: during an outage rate limiting fails open and permission checks fall back to
+	// PostgreSQL, so draining every replica (they share one Redis) would turn degradation into an outage.
+	advisory := map[string]httpserver.ReadinessCheck{}
+	if pinger, ok := a.caches.data.(interface{ Ping(context.Context) error }); ok {
+		advisory["redis"] = func(ctx context.Context) error {
+			pingCtx, cancel := context.WithTimeout(ctx, dbReadinessTimeout)
+			defer cancel()
+			return pinger.Ping(pingCtx)
+		}
+	}
+	httpserver.RegisterHealthRoutesWithAdvisory(a.engine, checks, advisory)
 
 	apiV1 := a.engine.Group(apiV1Prefix)
 	if a.cfg.Server.MaxRequestBodyBytes > 0 {
@@ -42,7 +52,8 @@ func (a *App) registerRoutes() {
 
 	publicV1 := apiV1.Group("")
 	if a.cfg.Server.APIRateLimit > 0 {
-		publicV1.Use(httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+		publicV1.Use(a.rateLimiter.Middleware(httpserver.RateLimitConfig{
+			Name:   "api-public",
 			Limit:  a.cfg.Server.APIRateLimit,
 			Window: time.Minute,
 			KeyFunc: func(c *gin.Context) string {
@@ -64,7 +75,8 @@ func (a *App) registerRoutes() {
 		authedV1 := apiV1.Group("")
 		authedV1.Use(auth.RequireAuth(a.jwt))
 		if a.cfg.Server.APIRateLimit > 0 {
-			authedV1.Use(httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+			authedV1.Use(a.rateLimiter.Middleware(httpserver.RateLimitConfig{
+				Name:   "api-authed",
 				Limit:  a.cfg.Server.APIRateLimit,
 				Window: time.Minute,
 				KeyFunc: func(c *gin.Context) string {

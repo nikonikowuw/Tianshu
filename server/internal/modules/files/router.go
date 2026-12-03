@@ -27,7 +27,8 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 
 // RegisterRoutes mounts authenticated file management endpoints under rg.
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
-	uploadRateLimit := httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+	uploadRateLimit := h.limiter.Middleware(httpserver.RateLimitConfig{
+		Name:   "files-upload",
 		Limit:  h.svc.uploadRateLimit(),
 		Window: time.Minute,
 		KeyFunc: func(c *gin.Context) string {

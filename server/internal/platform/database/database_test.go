@@ -452,4 +452,46 @@ DROP TABLE items;
 			t.Fatal("expected AfterCommit hook registered inside WithinTx->WithinReadTx to run on commit")
 		}
 	})
+
+	t.Run("RunExclusive elects a single runner and releases the lock", func(t *testing.T) {
+		const key = int64(0x7469616e736875ff)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		firstDone := make(chan error, 1)
+		go func() {
+			ran, err := database.RunExclusive(ctx, pool, key, func(context.Context) error {
+				close(entered)
+				<-release
+				return nil
+			})
+			if err == nil && !ran {
+				err = errors.New("first runner did not run")
+			}
+			firstDone <- err
+		}()
+		<-entered
+
+		// A second instance contending for the same key skips instead of blocking.
+		ran, err := database.RunExclusive(ctx, pool, key, func(context.Context) error {
+			t.Fatal("second runner must not execute while the lock is held")
+			return nil
+		})
+		if err != nil || ran {
+			t.Fatalf("contending RunExclusive = (%v, %v), want (false, nil)", ran, err)
+		}
+		close(release)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first RunExclusive error = %v", err)
+		}
+
+		// After release the lock is free again and fn errors propagate.
+		wantErr := errors.New("task failed")
+		ran, err = database.RunExclusive(ctx, pool, key, func(context.Context) error { return wantErr })
+		if !ran || !errors.Is(err, wantErr) {
+			t.Fatalf("RunExclusive after release = (%v, %v), want (true, %v)", ran, err, wantErr)
+		}
+		if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+			t.Fatalf("RunExclusive leaked %d pooled connections", acquired)
+		}
+	})
 }

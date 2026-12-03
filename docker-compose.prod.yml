@@ -11,6 +11,12 @@ services:
       TIANSHU_DATABASE__DSN: ${TIANSHU_DATABASE__DSN:?TIANSHU_DATABASE__DSN is required}
       TIANSHU_AUTH__JWT_SECRET: ${TIANSHU_AUTH__JWT_SECRET:?TIANSHU_AUTH__JWT_SECRET is required}
       TIANSHU_AUTH__COOKIE_SECURE: ${TIANSHU_AUTH__COOKIE_SECURE:-true}
+      # Multi-instance mode (single instance needs none of this): share rate limits / cooldowns /
+      # permission cache through Redis and use S3 (or a shared volume) for uploads, then scale `app`.
+      # Uncomment so empty values never override a mounted config.toml:
+      # TIANSHU_CACHE__DRIVER: redis
+      # TIANSHU_CACHE__REDIS_ADDR: redis:6379
+      # TIANSHU_CACHE__REDIS_PASSWORD: ${TIANSHU_CACHE__REDIS_PASSWORD:?required in redis mode}
     volumes:
       - app_uploads:/app/data/uploads
     healthcheck:

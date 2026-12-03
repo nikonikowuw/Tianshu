@@ -22,6 +22,7 @@
 - 时间、UUID、随机数通过注入的 clock/id 生成器控制；不要在测试里 `time.Sleep`。
 - 错误断言用 `errors.Is`/`errors.As`；不要只比较字符串。
 - 覆盖成功、边界、失败、回滚；权限错误与业务错误分开断言。
+- `platform/cache` 的驱动契约测试必须对 `memory` 与 `redis`（`miniredis`）运行同一套用例，保证一键切换不改变语义；涉及跨请求共享状态（限流、冷却、权限缓存失效）的改动，至少补一条“两个实例共享同一 `miniredis`”的用例证明全局语义成立。memory 驱动的时间用 `cache.WithClock` 注入，不要 `time.Sleep`。
 
 ## 3. DB 集成测试
 

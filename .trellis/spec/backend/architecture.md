@@ -25,8 +25,7 @@
     ├── platform/                    # 纯技术底座，禁止任何业务逻辑
     │   ├── config/                  # 配置加载与校验
     │   ├── database/                # DB 连接池 + TxManager（WithinTx / WithinReadTx，通过 ctx 透传事务）
-    │   ├── cache/                   # 统一 Cache 接口（默认进程内内存，可选 Redis 切换）
-    │   ├── ratelimit/               # 进程内有界固定窗口限流原语（供 httpserver 与业务模块复用）
+    │   ├── cache/                   # 跨请求共享状态 Cache 接口（memory 默认 / redis 多实例），含原子计数与版本守卫写
     │   ├── storage/                 # 统一 Storage 接口（LocalFS / s3 驱动）
     │   ├── security/                # Argon2id 密码哈希、HS256 JWT（sub/sid/uname）与密码策略校验
     │   ├── i18n/                    # 多语言翻译引擎、语言解析与回退策略
@@ -91,6 +90,7 @@
   2. `service.go` 只返回 `apperr.Error`，不引入 `gin.Context`，不拼接自然语言提示。
   3. `handler.go` 遇错统一执行 `_ = c.Error(err); return`，不手写 HTTP 状态码分支。
   4. `ErrorHandler` 中间件按 `ctx` 中的语言调用 `platform/i18n` 渲染 `message`，并统一翻译 `validator` 参数校验错误；未预期内部错误仅记录结构化日志，对外固定返回 HTTP `500` 与 `INTERNAL_ERROR`，禁止暴露原始 SQL 或堆栈。
+- **跨请求共享状态与部署拓扑**：权限缓存、限流计数、登录失败/冷却等跨请求可变状态一律经 `platform/cache.Cache`（`Incr` 固定窗口 / `IncrSliding` 滑动窗口 / `IncrMany` 批量原子计数、`Counter`、`SetIfCounter` + `GetIfCounter` 版本守卫读写——递增版本计数即令旧值失效，删除仅回收空间）存取，HTTP 限流统一用 `httpserver.RateLimiter`（由 `app` 注入各 Handler，`RateLimitConfig.Name` 在共享存储中隔离命名空间）；业务模块禁止自建 `map + sync.Mutex` 承载此类状态，否则多实例下语义失效。`cache.driver=memory`（默认）零外部依赖、仅支持单实例；`cache.driver=redis` 后同一镜像可多副本运行，无需改代码（如 `TIANSHU_CACHE__DRIVER=redis`、`TIANSHU_CACHE__REDIS_ADDR`）。多实例下的其余协调全部基于 PostgreSQL：janitor 经 `database.RunExclusive`（会话级 `pg_try_advisory_lock`）保证同一时刻至多一个实例执行（不重叠；各实例仍按自身周期尝试，任务需幂等），`auto_migrate` 经 Goose 会话锁串行，`SyncCatalog` 与 setup 初始化经事务级咨询锁串行；上传文件须使用 `s3` 或所有实例共享的 `local_root` 卷（`redis + local` 启动时告警）。Redis 仅支持单节点（含 Sentinel/代理暴露的单端点），不支持 Cluster；运行期 Redis 故障按降级处理（`/readyz` 中为参考项，不置 503）。
 - **事务边界**：仅允许在 `service*.go` 调用 `TxManager.WithinTx` / `TxManager.WithinReadTx`；`store*.go` 通过 `database.Executor(ctx, pool)` 自动拾取当前事务并绑定 `dbgen.New(exec)`，无事务时回落到连接池；业务模块与 `app` 生产代码禁止直接引用 `pgx.Tx` 或调用 `Begin` / `BeginTx`（由 `arch_test.go` 强制守卫）。
 - **静态资源与 SPA**：前端构建产物由 `internal/webui` 提供；API 路由优先，`NoRoute` 中 `/api/*` 未匹配仍返回 JSON 404，其余路径回退 `index.html`。详见第 6 节。
 

@@ -2,12 +2,8 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"hash/fnv"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,103 +17,115 @@ const (
 	loginFailWindowDuration = 15 * time.Minute
 )
 
-type loginFailureState struct {
-	Count        int       `json:"count"`
-	BlockedUntil time.Time `json:"blockedUntil"`
-}
+// Login throttling state lives entirely in cache.Cache counters so it is shared across instances
+// when the redis driver is enabled:
+//   - auth:fail:<subject>    consecutive-failure counter, sliding loginFailWindowDuration window
+//     (each failure re-arms the window, matching the "consecutive failures" baseline);
+//   - auth:block:<subject>   cooldown marker armed for loginCooldownDuration once failures reach maxLoginFailures;
+//   - auth:acct-rl:<subject> per-account request counter, fixed loginAccountRateWindow window.
+const (
+	loginFailKeyPrefix  = "auth:fail:"
+	loginBlockKeyPrefix = "auth:block:"
+	accountRateKeyPfx   = "auth:acct-rl:"
+)
 
-func (s *Service) failLockForKey(key string) *sync.Mutex {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return &s.failLocks[h.Sum32()%failLockShardCount]
-}
-
-func (s *Service) checkLoginCooldownByKeys(ctx context.Context, keys []string) int {
-	if s.cache == nil {
+// peekAccountRate reports the Retry-After seconds when subject already exhausted its per-account budget.
+func (s *Service) peekAccountRate(ctx context.Context, store cache.Cache, subject string) int {
+	c, err := store.Counter(ctx, accountRateKeyPfx+subject)
+	if err != nil {
+		s.log.Warn("read login account rate counter failed", "error", err)
 		return 0
 	}
-	now := s.now().UTC()
+	if c.Value < maxLoginAccountRequestsPerMin {
+		return 0
+	}
+	return retryAfterSeconds(c.TTL, loginAccountRateWindow)
+}
+
+// allowAccountRate consumes one per-account login attempt; store failures fail open with a warning.
+func (s *Service) allowAccountRate(ctx context.Context, store cache.Cache, subject string) (bool, int) {
+	c, err := store.Incr(ctx, accountRateKeyPfx+subject, loginAccountRateWindow)
+	if err != nil {
+		s.log.Warn("increment login account rate counter failed", "error", err)
+		return true, 0
+	}
+	if c.Value <= maxLoginAccountRequestsPerMin {
+		return true, 0
+	}
+	return false, retryAfterSeconds(c.TTL, loginAccountRateWindow)
+}
+
+func (s *Service) checkLoginCooldownByKeys(ctx context.Context, store cache.Cache, keys []string) int {
 	var maxRetry int
 	for _, key := range keys {
-		raw, err := s.cache.Get(ctx, key)
+		c, err := store.Counter(ctx, loginBlockKey(key))
 		if err != nil {
-			if !errors.Is(err, cache.ErrNotFound) {
-				s.log.Warn("read login cooldown cache failed", "key", key, "error", err)
-			}
+			s.log.Warn("read login cooldown failed", "key", key, "error", err)
 			continue
 		}
-		var st loginFailureState
-		if err := json.Unmarshal(raw, &st); err != nil {
-			s.log.Warn("unmarshal login cooldown state failed", "key", key, "error", err)
+		if c.Value <= 0 {
 			continue
 		}
-		if now.Before(st.BlockedUntil) {
-			secs := max(int(math.Ceil(st.BlockedUntil.Sub(now).Seconds())), 1)
-			if secs > maxRetry {
-				maxRetry = secs
-			}
+		if secs := retryAfterSeconds(c.TTL, loginCooldownDuration); secs > maxRetry {
+			maxRetry = secs
 		}
 	}
 	return maxRetry
 }
 
-func (s *Service) recordLoginFailureByKeys(ctx context.Context, keys []string) {
-	if s.cache == nil {
-		return
-	}
-	now := s.now().UTC()
+// recordLoginFailureByKeys atomically counts a failure per subject and arms the cooldown marker when
+// the threshold is reached. Atomic counters keep the threshold exact across concurrent instances.
+func (s *Service) recordLoginFailureByKeys(ctx context.Context, store cache.Cache, keys []string) {
 	for _, key := range keys {
-		mu := s.failLockForKey(key)
-		mu.Lock()
-		var st loginFailureState
-		raw, err := s.cache.Get(ctx, key)
-		if err == nil {
-			if unmarshalErr := json.Unmarshal(raw, &st); unmarshalErr != nil {
-				s.log.Warn("unmarshal login cooldown state failed", "key", key, "error", unmarshalErr)
-				st = loginFailureState{}
-			} else if !st.BlockedUntil.IsZero() && !now.Before(st.BlockedUntil) {
-				st = loginFailureState{}
-			}
-		} else if !errors.Is(err, cache.ErrNotFound) {
-			s.log.Warn("read login cooldown cache failed", "key", key, "error", err)
+		c, err := store.IncrSliding(ctx, key, loginFailWindowDuration)
+		if err != nil {
+			s.log.Warn("record login failure failed", "key", key, "error", err)
+			continue
 		}
-
-		st.Count++
-		ttl := loginFailWindowDuration
-		if st.Count >= maxLoginFailures {
-			st.BlockedUntil = now.Add(loginCooldownDuration)
-			ttl = loginCooldownDuration
+		if c.Value < maxLoginFailures {
+			continue
 		}
-		encoded, marshalErr := json.Marshal(st)
-		if marshalErr != nil {
-			s.log.Warn("marshal login cooldown state failed", "key", key, "error", marshalErr)
-		} else if setErr := s.cache.Set(ctx, key, encoded, ttl); setErr != nil {
-			s.log.Warn("write login cooldown cache failed", "key", key, "error", setErr)
+		if _, err := store.Incr(ctx, loginBlockKey(key), loginCooldownDuration); err != nil {
+			s.log.Warn("arm login cooldown failed", "key", key, "error", err)
+			continue
 		}
-		mu.Unlock()
+		// Start a fresh failure window once the cooldown expires.
+		if err := store.Delete(ctx, key); err != nil {
+			s.log.Warn("reset login failure counter failed", "key", key, "error", err)
+		}
 	}
 }
 
 func (s *Service) clearLoginFailuresByKeys(ctx context.Context, keys []string) {
-	if s.cache == nil {
+	if len(keys) == 0 {
 		return
 	}
+	all := make([]string, 0, len(keys)*2)
 	for _, key := range keys {
-		mu := s.failLockForKey(key)
-		mu.Lock()
-		if err := s.cache.Delete(ctx, key); err != nil {
-			s.log.Warn("delete login cooldown cache failed", "key", key, "error", err)
-		}
-		mu.Unlock()
+		all = append(all, key, loginBlockKey(key))
 	}
+	if err := s.cache.Delete(ctx, all...); err != nil {
+		s.log.Warn("clear login failure state failed", "count", len(keys), "error", err)
+	}
+}
+
+func loginBlockKey(failKey string) string {
+	return loginBlockKeyPrefix + strings.TrimPrefix(failKey, loginFailKeyPrefix)
+}
+
+func retryAfterSeconds(ttl, fallback time.Duration) int {
+	if ttl <= 0 {
+		ttl = fallback
+	}
+	return max(int(math.Ceil(ttl.Seconds())), 1)
 }
 
 func preLookupFailKeys(ip, identifier string) []string {
 	keys := make([]string, 0, 2)
 	if identifier != "" {
-		keys = append(keys, "auth:fail:acct:"+identifier)
+		keys = append(keys, loginFailKeyPrefix+"acct:"+identifier)
 		if ip != "" {
-			keys = append(keys, "auth:fail:ipacct:"+ip+":"+identifier)
+			keys = append(keys, loginFailKeyPrefix+"ipacct:"+ip+":"+identifier)
 		}
 	}
 	return keys
@@ -130,13 +138,13 @@ func canonicalFailKeys(ip, identifier string, user User) []string {
 		if subject == "" {
 			return
 		}
-		k1 := "auth:fail:acct:" + subject
+		k1 := loginFailKeyPrefix + "acct:" + subject
 		if _, dup := seen[k1]; !dup {
 			seen[k1] = struct{}{}
 			keys = append(keys, k1)
 		}
 		if ip != "" {
-			k2 := "auth:fail:ipacct:" + ip + ":" + subject
+			k2 := loginFailKeyPrefix + "ipacct:" + ip + ":" + subject
 			if _, dup := seen[k2]; !dup {
 				seen[k2] = struct{}{}
 				keys = append(keys, k2)

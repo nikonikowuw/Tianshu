@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
 )
@@ -29,12 +30,23 @@ const (
 
 // Handler exposes HTTP endpoints for the files module.
 type Handler struct {
-	svc *Service
+	svc     *Service
+	limiter *httpserver.RateLimiter
+}
+
+// HandlerOptions configures optional files HTTP transport behavior.
+type HandlerOptions struct {
+	// RateLimiter backs the per-user upload limit; nil uses private in-process counters.
+	RateLimiter *httpserver.RateLimiter
 }
 
 // NewHandler creates a Handler bound to svc.
-func NewHandler(svc *Service) *Handler {
-	return &Handler{svc: svc}
+func NewHandler(svc *Service, opts ...HandlerOptions) *Handler {
+	h := &Handler{svc: svc}
+	if len(opts) > 0 {
+		h.limiter = opts[0].RateLimiter
+	}
+	return h
 }
 
 func (h *Handler) upload(c *gin.Context) {

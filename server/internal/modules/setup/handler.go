@@ -4,6 +4,8 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"tianshu/internal/platform/httpserver"
 )
 
 const defaultInitRateLimitPerMinute = 5
@@ -11,23 +13,31 @@ const defaultInitRateLimitPerMinute = 5
 // HandlerOptions configures optional setup HTTP transport behavior.
 type HandlerOptions struct {
 	InitRateLimit int
+	// RateLimiter backs the per-IP init limit; nil uses private in-process counters.
+	RateLimiter *httpserver.RateLimiter
 }
 
 // Handler exposes HTTP endpoints for system initialization.
 type Handler struct {
 	service       *Service
 	initRateLimit int
+	limiter       *httpserver.RateLimiter
 }
 
 // NewHandler creates a setup Handler backed by service.
 func NewHandler(service *Service, opts ...HandlerOptions) *Handler {
 	limit := defaultInitRateLimitPerMinute
-	if len(opts) > 0 && opts[0].InitRateLimit > 0 {
-		limit = opts[0].InitRateLimit
+	var limiter *httpserver.RateLimiter
+	if len(opts) > 0 {
+		if opts[0].InitRateLimit > 0 {
+			limit = opts[0].InitRateLimit
+		}
+		limiter = opts[0].RateLimiter
 	}
 	return &Handler{
 		service:       service,
 		initRateLimit: limit,
+		limiter:       limiter,
 	}
 }
 

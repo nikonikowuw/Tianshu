@@ -97,26 +97,24 @@ func NewEngine(opts Options) (*gin.Engine, error) {
 }
 
 // RegisterHealthRoutes mounts /healthz (liveness) and /readyz (dependency readiness).
+// Every check is critical: any failure turns /readyz into 503.
 func RegisterHealthRoutes(r *gin.Engine, checks map[string]ReadinessCheck) {
+	RegisterHealthRoutesWithAdvisory(r, checks, nil)
+}
+
+// RegisterHealthRoutesWithAdvisory mounts /healthz and /readyz with two classes of checks:
+// critical failures turn /readyz into 503 "degraded"; advisory failures are reported in "checks"
+// (status stays 200, overall status "ok") for dependencies the service degrades around, such as
+// a shared cache whose outage makes rate limiting fail open instead of failing requests.
+func RegisterHealthRoutesWithAdvisory(r *gin.Engine, critical, advisory map[string]ReadinessCheck) {
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
 	r.GET("/readyz", func(c *gin.Context) {
-		results := make(map[string]string, len(checks))
-		healthy := true
-		for name, fn := range checks {
-			if fn == nil {
-				results[name] = "ok"
-				continue
-			}
-			if err := fn(c.Request.Context()); err != nil {
-				results[name] = "error"
-				healthy = false
-				continue
-			}
-			results[name] = "ok"
-		}
+		results := make(map[string]string, len(critical)+len(advisory))
+		healthy := runReadinessChecks(c, critical, results)
+		_ = runReadinessChecks(c, advisory, results)
 
 		status := http.StatusOK
 		state := "ok"
@@ -129,6 +127,23 @@ func RegisterHealthRoutes(r *gin.Engine, checks map[string]ReadinessCheck) {
 			"checks": results,
 		})
 	})
+}
+
+func runReadinessChecks(c *gin.Context, checks map[string]ReadinessCheck, results map[string]string) bool {
+	healthy := true
+	for name, fn := range checks {
+		if fn == nil {
+			results[name] = "ok"
+			continue
+		}
+		if err := fn(c.Request.Context()); err != nil {
+			results[name] = "error"
+			healthy = false
+			continue
+		}
+		results[name] = "ok"
+	}
+	return healthy
 }
 
 func configureValidatorTagNames() {
