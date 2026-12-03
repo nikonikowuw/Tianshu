@@ -19,17 +19,20 @@ import (
 	"tianshu/internal/shared/authctx"
 )
 
-const auditStatusSuccess = "success"
+const (
+	auditStatusSuccess = "success"
+
+	catalogSyncAdvisoryLockKey = int64(0x7469616e73687504)
+)
 
 // Service coordinates RBAC catalog seeding, role CRUD, role assignment, and cached permission checks.
 type Service struct {
-	store       store
-	tx          TxRunner
-	cache       cache.Cache
-	i18n        *i18n.Bundle
-	audit       auditlog.Recorder
-	log         *slog.Logger
-	cacheShards [cacheShardCount]userCacheShard
+	store store
+	tx    TxRunner
+	cache cache.Cache
+	i18n  *i18n.Bundle
+	audit auditlog.Recorder
+	log   *slog.Logger
 }
 
 // NewService creates a new access Service backed by PostgreSQL.
@@ -49,7 +52,7 @@ func newServiceWithStore(s store, d ServiceDeps) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	svc := &Service{
+	return &Service{
 		store: s,
 		tx:    d.Tx,
 		cache: d.Cache,
@@ -57,15 +60,15 @@ func newServiceWithStore(s store, d ServiceDeps) *Service {
 		audit: d.Audit,
 		log:   log,
 	}
-	for i := range svc.cacheShards {
-		svc.cacheShards[i].gens = make(map[uuid.UUID]uint64)
-	}
-	return svc
 }
 
 // SyncCatalog idempotently upserts all declarative permissions and built-in system roles in one transaction.
 func (s *Service) SyncCatalog(ctx context.Context) error {
 	return s.withinTx(ctx, func(txCtx context.Context) error {
+		// Serialize concurrent instance startups so catalog upserts never interleave.
+		if err := database.AcquireAdvisoryXactLock(txCtx, catalogSyncAdvisoryLockKey); err != nil {
+			return apperr.Internal(err)
+		}
 		perms := Catalog()
 		for _, p := range perms {
 			if err := s.store.UpsertPermission(txCtx, p); err != nil {

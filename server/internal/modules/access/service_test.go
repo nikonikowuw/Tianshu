@@ -3,12 +3,14 @@ package access
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 
 	"tianshu/internal/platform/cache"
@@ -931,6 +933,137 @@ func TestGetUserAccessPreventsStaleWriteBackOnConcurrentInvalidate(t *testing.T)
 	}
 	if canDelete {
 		t.Fatal("stale cache write-back resurrected revoked users:delete permission")
+	}
+}
+
+// deleteFailingCache simulates a cache whose deletes fail (e.g. a transient Redis error).
+type deleteFailingCache struct {
+	cache.Cache
+}
+
+func (deleteFailingCache) Delete(context.Context, ...string) error {
+	return errors.New("delete unavailable")
+}
+
+// TestRevocationAppliesWhenCacheDeleteFails proves the version bump alone invalidates the cached
+// entry, so a failed delete cannot keep serving revoked permissions until TTL.
+func TestRevocationAppliesWhenCacheDeleteFails(t *testing.T) {
+	s := newFakeStore()
+	mem := cache.NewMemory()
+	defer func() { _ = mem.Close() }()
+	svc := newServiceWithStore(s, ServiceDeps{
+		Tx:    fakeTxRunner{},
+		Cache: deleteFailingCache{Cache: mem},
+		Log:   logger.New("test", "error", io.Discard),
+	})
+	if err := svc.SyncCatalog(t.Context()); err != nil {
+		t.Fatalf("SyncCatalog() error = %v", err)
+	}
+	role, err := svc.CreateRole(t.Context(), CreateRoleInput{
+		Code:        "flaky_editor",
+		Name:        "Flaky Editor",
+		Permissions: []string{PermUsersRead, PermUsersDelete},
+	})
+	if err != nil {
+		t.Fatalf("CreateRole() error = %v", err)
+	}
+	userID := uuid.Must(uuid.NewV7())
+	if err := svc.AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
+		t.Fatalf("AssignRoleByCode() error = %v", err)
+	}
+	if ok, _ := svc.HasPermission(t.Context(), userID, PermUsersDelete); !ok {
+		t.Fatal("expected users:delete before revocation")
+	}
+	if _, err := mem.Get(t.Context(), userCacheKey(userID)); err != nil {
+		t.Fatalf("expected cached entry before revocation: %v", err)
+	}
+
+	nextPerms := []string{PermUsersRead}
+	if _, err := svc.UpdateRole(t.Context(), UpdateRoleInput{RoleID: role.ID, Permissions: &nextPerms}); err != nil {
+		t.Fatalf("UpdateRole() error = %v", err)
+	}
+	if _, err := mem.Get(t.Context(), userCacheKey(userID)); err != nil {
+		t.Fatalf("test precondition: stale entry should survive the failed delete, got %v", err)
+	}
+	if ok, err := svc.HasPermission(t.Context(), userID, PermUsersDelete); err != nil || ok {
+		t.Fatalf("HasPermission(users:delete) after revocation = (%v, %v), want false", ok, err)
+	}
+}
+
+// TestUserAccessCacheConsistentAcrossInstances runs the slow reader on instance A and the role
+// update on instance B, both sharing one redis store: B's invalidation must reach A's cache and
+// block A's in-flight stale write-back.
+func TestUserAccessCacheConsistentAcrossInstances(t *testing.T) {
+	s := newFakeStore()
+	srv := miniredis.RunT(t)
+	newInstance := func() *Service {
+		shared, err := cache.NewRedis(t.Context(), cache.RedisConfig{Addr: srv.Addr(), KeyPrefix: "t:"})
+		if err != nil {
+			t.Fatalf("NewRedis() error = %v", err)
+		}
+		t.Cleanup(func() { _ = shared.Close() })
+		return newServiceWithStore(s, ServiceDeps{
+			Tx:    fakeTxRunner{},
+			Cache: shared,
+			Log:   logger.New("test", "error", io.Discard),
+		})
+	}
+	a, b := newInstance(), newInstance()
+	if err := a.SyncCatalog(t.Context()); err != nil {
+		t.Fatalf("SyncCatalog() error = %v", err)
+	}
+	role, err := b.CreateRole(t.Context(), CreateRoleInput{
+		Code:        "shared_editor",
+		Name:        "Shared Editor",
+		Permissions: []string{PermUsersRead, PermUsersDelete},
+	})
+	if err != nil {
+		t.Fatalf("CreateRole() error = %v", err)
+	}
+	userID := uuid.Must(uuid.NewV7())
+	if err := b.AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
+		t.Fatalf("AssignRoleByCode() error = %v", err)
+	}
+
+	// Warm the shared cache through A, then invalidate through B: A's next read must miss and reload.
+	if ok, _ := a.HasPermission(t.Context(), userID, PermUsersDelete); !ok {
+		t.Fatal("expected users:delete before revocation")
+	}
+	b.InvalidateUserCache(t.Context(), userID)
+	if srv.Exists("t:" + userCacheKey(userID)) {
+		t.Fatal("instance B invalidation did not clear the shared cache entry")
+	}
+
+	readEntered := make(chan struct{})
+	resumeRead := make(chan struct{})
+	s.onListPerms = func() {
+		s.onListPerms = nil
+		close(readEntered)
+		<-resumeRead
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		_, gErr := a.GetUserAccess(t.Context(), userID)
+		readDone <- gErr
+	}()
+	<-readEntered
+	nextPerms := []string{PermUsersRead}
+	if _, err := b.UpdateRole(t.Context(), UpdateRoleInput{RoleID: role.ID, Permissions: &nextPerms}); err != nil {
+		t.Fatalf("UpdateRole() error = %v", err)
+	}
+	close(resumeRead)
+	if rErr := <-readDone; rErr != nil {
+		t.Fatalf("slow GetUserAccess() error = %v", rErr)
+	}
+
+	for name, inst := range map[string]*Service{"a": a, "b": b} {
+		canDelete, err := inst.HasPermission(t.Context(), userID, PermUsersDelete)
+		if err != nil {
+			t.Fatalf("instance %s HasPermission() error = %v", name, err)
+		}
+		if canDelete {
+			t.Fatalf("instance %s still grants revoked users:delete (stale cross-instance cache)", name)
+		}
 	}
 }
 

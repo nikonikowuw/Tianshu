@@ -174,9 +174,51 @@ func TestConfigValidateBranches(t *testing.T) {
 		}
 
 		cfg = config.Default()
-		cfg.Cache.Driver = "redis"
+		cfg.Cache.Driver = "memcached"
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected validation error for unsupported cache.driver")
+		}
+
+		cfg = config.Default()
+		cfg.Cache.Driver = "redis"
+		cfg.Cache.RedisAddr = "  "
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected validation error for redis driver without redis_addr")
+		}
+
+		cfg = config.Default()
+		cfg.Cache.Driver = "redis"
+		cfg.Cache.RedisDB = -1
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected validation error for negative cache.redis_db")
+		}
+
+		cfg = config.Default()
+		cfg.Cache.Driver = "Redis"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("redis driver with default addr should validate, got %v", err)
+		}
+	})
+
+	t.Run("production redis requires a strong password", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.App.Env = "production"
+		cfg.Auth.JWTSecret = testProdJWTSecret
+		cfg.Auth.CookieSecure = true
+		cfg.Database.DSN = testProdDatabaseDSN
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("baseline production config invalid: %v", err)
+		}
+		cfg.Cache.Driver = "redis"
+		for _, weak := range []string{"", "  ", "password", "root"} {
+			cfg.Cache.RedisPassword = weak
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected production validation error for redis password %q", weak)
+			}
+		}
+		cfg.Cache.RedisPassword = "s3cure-redis-pass-0f9a"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("production redis with strong password should validate, got %v", err)
 		}
 	})
 }

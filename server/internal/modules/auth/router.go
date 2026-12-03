@@ -13,7 +13,8 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 	sameOrigin := requireSameOrigin(h.allowedOrigins, h.service.cookieSecure())
 	g := rg.Group("/auth")
 	g.POST("/login",
-		httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+		h.limiter.Middleware(httpserver.RateLimitConfig{
+			Name:   "auth-login",
 			Limit:  h.service.loginRateLimit(),
 			Window: time.Minute,
 		}),
@@ -21,7 +22,8 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 	)
 	g.POST("/refresh",
 		sameOrigin,
-		httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+		h.limiter.Middleware(httpserver.RateLimitConfig{
+			Name:   "auth-refresh",
 			Limit:  h.service.refreshRateLimit(),
 			Window: time.Minute,
 		}),
@@ -29,7 +31,8 @@ func (h *Handler) RegisterPublicRoutes(rg *gin.RouterGroup) {
 	)
 	g.POST("/logout",
 		sameOrigin,
-		httpserver.RateLimitMiddleware(httpserver.RateLimitConfig{
+		h.limiter.Middleware(httpserver.RateLimitConfig{
+			Name:   "auth-logout",
 			Limit:  h.service.logoutRateLimit(),
 			Window: time.Minute,
 		}),

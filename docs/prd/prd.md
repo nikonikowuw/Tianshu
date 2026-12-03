@@ -91,7 +91,7 @@ flowchart TD
 
 - **声明与同步**：权限码以常量形式在 Go 代码中声明，按标准动作细粒度拆分（`dashboard:read`、`users:read`、`users:create`、`users:update`、`users:delete`、`roles:read`、`roles:create`、`roles:update`、`roles:delete`、`menus:read`、`menus:create`、`menus:update`、`menus:delete`、`audit:read`、`files:read`、`files:upload`、`files:delete`），服务启动时自动 upsert 到 `permissions` 表。
 - **超管保护**：系统内置 `super_admin` 角色（`is_system = true`），拥有全量权限，禁止删除该角色、禁止移除或禁用系统中最后一名活跃超级管理员。
-- **缓存与失效**：用户聚合权限通过 `Cache` 接口缓存（默认进程内内存，配置 Redis 后自动切换）；当角色权限变更或用户角色变更时主动失效对应缓存。
+- **缓存与失效**：用户聚合权限通过 `Cache` 接口缓存（默认进程内内存，`cache.driver=redis` 后自动切换为多实例共享）；当角色权限变更或用户角色变更时主动失效对应缓存，失效经共享版本计数对所有实例即时生效。
 - **前端联动**：登录后调用 `GET /api/v1/auth/me` 获取用户档案与 `permissions: string[]`，驱动侧边栏菜单过滤、TanStack Router 路由守卫与 `<PermissionGuard>` 操作按钮显隐。
 
 ### 3.5 前后端协作国际化（i18n）
@@ -297,4 +297,4 @@ flowchart TD
 ### 6.3 开发、部署与 trellis 治理交付物
 
 - **本地开发环境**：`docker-compose.yml` 默认启动 PostgreSQL 17，提供 `--profile minio`（MinIO）与 `--profile redis`（Redis）按需开启；根 `Makefile` 提供 `dev`、`build`、`test`、`lint`、`docker` 等入口，`server/Makefile` 负责 `web-build`、`web-embed`、`server-build`、`test`、`lint`、`sqlc`、`swagger` 等 Go 侧目标；后端支持 `air` 热重载，前端 `pnpm dev` 与 Go API 通过 Vite proxy 联调。
-- **生产部署套件**：`server/Dockerfile` 多阶段构建（Node 构建 `web/dist` → 复制到 `server/internal/webui/dist` → Go 编译单二进制；build context 为仓库根，执行 `docker build -f server/Dockerfile .`）；`docker-compose.prod.yml` 默认只启动 app（可选 `--profile nginx` 启用 TLS/边缘代理）；`deploy/nginx/default.conf` 仅作为可选反向代理配置，不再托管静态资源。
+- **生产部署套件**：`server/Dockerfile` 多阶段构建（Node 构建 `web/dist` → 复制到 `server/internal/webui/dist` → Go 编译单二进制；build context 为仓库根，执行 `docker build -f server/Dockerfile .`）；`docker-compose.prod.yml` 默认只启动 app（可选 `--profile nginx` 启用 TLS/边缘代理）；默认单实例零 Redis 依赖，设置 `TIANSHU_CACHE__DRIVER=redis` 并使用 S3（或共享卷）存储后即可多副本水平扩展；`deploy/nginx/default.conf` 仅作为可选反向代理配置，不再托管静态资源。

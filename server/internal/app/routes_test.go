@@ -55,6 +55,7 @@ func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cac
 		t.Fatalf("NewJWTManager() error = %v", err)
 	}
 	memCache := cache.NewMemory()
+	throttle := cache.NewMemory()
 	storeReg, err := initStorage(t.Context(), cfg.Storage, log)
 	if err != nil {
 		t.Fatalf("initStorage() error = %v", err)
@@ -73,14 +74,15 @@ func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cac
 	}
 
 	application := &App{
-		cfg:     cfg,
-		log:     log,
-		i18n:    bundle,
-		hasher:  hasher,
-		jwt:     jwtMgr,
-		cache:   memCache,
-		storage: storeReg,
-		engine:  engine,
+		cfg:         cfg,
+		log:         log,
+		i18n:        bundle,
+		hasher:      hasher,
+		jwt:         jwtMgr,
+		caches:      cacheStores{data: memCache, throttle: throttle, probes: cache.NewMemory()},
+		rateLimiter: httpserver.NewRateLimiter(throttle, log),
+		storage:     storeReg,
+		engine:      engine,
 	}
 	if err := application.initModules(t.Context(), moduleInitOptions{}); err != nil {
 		t.Fatalf("initModules() error = %v", err)
@@ -136,7 +138,7 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 		t.Fatalf("jwt.SignWithUsername() error = %v", err)
 	}
 	emptyAccess, _ := json.Marshal(access.UserAccess{Roles: []string{}, Permissions: []string{}})
-	if err := memCache.Set(t.Context(), "access:user:"+userID.String(), emptyAccess, time.Minute); err != nil {
+	if err := seedUserAccess(t, memCache, userID, emptyAccess); err != nil {
 		t.Fatalf("memCache.Set() error = %v", err)
 	}
 
@@ -240,7 +242,7 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 				access.PermMenusDelete,
 			},
 		})
-		if err := wiredCache.Set(t.Context(), "access:user:"+callerID.String(), allPerms, time.Minute); err != nil {
+		if err := seedUserAccess(t, wiredCache, callerID, allPerms); err != nil {
 			t.Fatalf("wiredCache.Set: %v", err)
 		}
 
@@ -559,4 +561,16 @@ func TestRunPeriodicJanitor(t *testing.T) {
 			t.Fatalf("task run count = %d, want 1 when canceled inside initial pass", got)
 		}
 	})
+}
+
+// seedUserAccess writes a permission cache entry the way access.Service does (versioned against
+// the per-user invalidation counter), so wired route tests can grant permissions without a DB.
+func seedUserAccess(t *testing.T, c cache.Cache, userID uuid.UUID, payload []byte) error {
+	t.Helper()
+	base := "access:user:" + userID.String()
+	ok, err := c.SetIfCounter(t.Context(), base+":ver", 0, base, payload, time.Minute)
+	if err == nil && !ok {
+		err = errors.New("seed rejected: version counter already bumped")
+	}
+	return err
 }

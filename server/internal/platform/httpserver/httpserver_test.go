@@ -155,6 +155,33 @@ func TestReadyzDegradedReturns503(t *testing.T) {
 	}
 }
 
+func TestReadyzAdvisoryFailureStaysReady(t *testing.T) {
+	r := newTestEngine(t)
+	httpserver.RegisterHealthRoutesWithAdvisory(r,
+		map[string]httpserver.ReadinessCheck{"postgres": func(context.Context) error { return nil }},
+		map[string]httpserver.ReadinessCheck{"redis": func(context.Context) error { return errors.New("dial tcp: refused") }},
+	)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/readyz with advisory failure = %d, want 200", rec.Code)
+	}
+	var body struct {
+		Status string            `json:"status"`
+		Checks map[string]string `json:"checks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal readyz: %v", err)
+	}
+	if body.Status != "ok" || body.Checks["postgres"] != "ok" || body.Checks["redis"] != "error" {
+		t.Fatalf("readyz body = %+v, want status ok with redis=error", body)
+	}
+	if strings.Contains(rec.Body.String(), "refused") {
+		t.Fatalf("readyz leaked raw dependency error: %s", rec.Body.String())
+	}
+}
+
 func TestErrorContractValidation400Vs422AndI18n(t *testing.T) {
 	type payload struct {
 		Email string `json:"email" binding:"required,email"`

@@ -35,7 +35,7 @@
 - 禁用/软删除用户/管理员重置他人密码：显式吊销该用户全部 session（软删除不触发外键 `ON DELETE CASCADE`）；若存在物理清理，再由外键级联清理 `user_sessions`。
 - **管理端写端点活跃态守卫与提权/自我保护**：所有管理端写端点——包括用户管理（`POST /api/v1/users`、`PATCH /api/v1/users/:id`、`DELETE /api/v1/users/:id`）、角色与菜单管理（`POST/PATCH/DELETE /api/v1/roles*`、`POST/PUT/PATCH/DELETE /api/v1/menus*`）以及文件管理（`POST /api/v1/files`、`POST /api/v1/files/avatar`、`DELETE /api/v1/files/:id`）——均实时校验操作者账号未软删除（`401`）、处于 `active` 状态（`403 AUTH_ACCOUNT_DISABLED`）且当前 `session_id` 仍活跃未吊销（`401`），防止被禁用或被踢下线的管理员在 Access Token 残余窗口内篡改角色/菜单或上传/删除系统文件。其中用户管理写端点进一步在咨询锁（`usersSuperAdminGuardKey`）串行化事务内通过 `FOR SHARE` 锁定操作者会话并执行提权与自我保护校验：只有当前持有 `super_admin` 角色的操作者可以授予/撤销 `super_admin` 角色，以及编辑、禁用或删除 `super_admin` 账号（否则返回 `403 USERS_SUPER_ADMIN_PROTECTED`）；操作者禁止删除自身、禁用自身或移除自身的 `super_admin` 角色（`409 USERS_SELF_OPERATION_FORBIDDEN`），消除 `POST /api/v1/users` 授予 `super_admin` 时的并发降权 TOCTOU 竞态。
 - 会话列表只返回当前用户自己的记录；`id`、IP、UA、最近使用时间、当前设备标记；不返回 token/hash。
-- 过期 session 与过期 `refresh_token_history` 由 janitor 按 `auth.session_retention_days`（默认 7 天，`0` 禁用）定期分批清理（启动后经短时错峰延迟立即执行首轮清理，再进入固定周期调度，避免高频滚动发版饿死清理任务；`files` 与 `audit` 后台 janitor 同理）；已吊销会话保留至过期后再清理以维持重放检测。
+- 过期 session 与过期 `refresh_token_history` 由 janitor 按 `auth.session_retention_days`（默认 7 天，`0` 禁用）定期分批清理（启动后经短时错峰延迟立即执行首轮清理，再进入固定周期调度，避免高频滚动发版饿死清理任务；`files` 与 `audit` 后台 janitor 同理）；已吊销会话保留至过期后再清理以维持重放检测。多实例部署时各 janitor 经 PostgreSQL 会话级咨询锁保证同一时刻至多一个实例执行（不重叠，但每个实例按自身周期各自尝试，清理任务均幂等）。
 
 ## 4. 登录、Setup 与登出
 
@@ -70,13 +70,14 @@
 | `POST /setup/init`   | 5 次/分钟/IP（`server.setup_rate_limit`，最小 1） |
 | `PUT /profile/password` | 5 次/分钟/用户（`server.password_change_rate_limit`，最小 1） |
 | 文件上传             | 20 次/分钟/用户（`storage.upload_rate_limit`，最小 1） |
-| 全局 API             | 按 IP（公开路由）/用户（已认证路由）有界固定窗口限流，通过 `server.api_rate_limit` 配置（默认 300 次/分钟，`0` 禁用） |
+| 全局 API             | 按 IP（公开路由）/用户（已认证路由）固定窗口计数（经 `platform/cache`，redis 驱动下多实例共享），通过 `server.api_rate_limit` 配置（默认 300 次/分钟，`0` 禁用） |
 
 - 非文件上传 API 请求体大小受 `server.max_request_body_bytes`（默认 1 MiB，`0` 禁用）保护，超限返回 `413 PAYLOAD_TOO_LARGE`。
 
 - 超限返回 `429 RATE_LIMITED` + `Retry-After`。
+- 所有限流计数与软冷却均存于 `platform/cache`：`memory` 驱动下按单进程计数（权限缓存、限流/冷却/真实账号登录计数、未知标识登录探测计数分别使用独立的有界内存实例：权限缓存抖动或随机用户名喷射都不会 LRU 挤掉真实账号的安全计数器），`redis` 驱动下为全部实例共享的全局预算（原子 `INCR`，阈值跨实例精确）。共享存储运行期不可用时限流**放行（fail-open）**并记 Warn 日志，权限校验回落 PostgreSQL，`/readyz` 仅将 `redis` 作为参考项上报（不置 503），保证 Redis 故障不致整站不可用；Redis 客户端采用短超时与单次重试以限制故障期附加延迟。启动期 Redis 不可达则直接失败（尽早暴露地址/凭据错误）。
 - 限流键要兼容反向代理：只信任配置的 `trusted_proxies`，从可信 `X-Forwarded-For` 取客户端 IP。
-- **账号锁定与软冷却**：MVP 不做永久账号锁定，不因登录失败改写 `users.status = 'disabled'`（防止攻击者针对已知用户名锁死管理员）；在双维度限流之上，通过 `platform/cache` 叠加短时自动过期软冷却（同一 `(IP, 账号)` 或单账号连续失败达到阈值，默认 10 次，触发 15 分钟自动过期冷却，返回 `429 RATE_LIMITED` + `Retry-After`）。
+- **账号锁定与软冷却**：MVP 不做永久账号锁定，不因登录失败改写 `users.status = 'disabled'`（防止攻击者针对已知用户名锁死管理员）；在双维度限流之上，通过 `platform/cache` 叠加短时自动过期软冷却（同一 `(IP, 账号)` 或单账号连续失败达到阈值，默认 10 次，触发 15 分钟自动过期冷却，返回 `429 RATE_LIMITED` + `Retry-After`）。“连续失败”按滑动窗口计数：每次失败都把 15 分钟窗口顺延（`IncrSliding`），间隔慢速爆破只要两次失败相距不足 15 分钟就持续累计；成功登录清零。
 
 ## 7. 文件上传与下载
 
@@ -106,7 +107,7 @@
 
 ## 9. 配置、代理与传输
 
-- 生产禁止默认 JWT Secret、默认 DB 密码、默认 MinIO/Redis 凭据；启动校验失败即退出。
+- 生产禁止默认 JWT Secret、默认 DB 密码、默认 MinIO/Redis 凭据；启动校验失败即退出。`cache.driver=redis` 时生产必须配置强 `cache.redis_password`（Redis 承载权限缓存与防爆破计数，未鉴权写入即可提权或解除冷却）；托管 Redis 可用 `redis_username`（ACL）与 `redis_tls = true`；建议为 Tianshu 使用独立 Redis 或设置 `maxmemory-policy noeviction`，避免安全计数器被淘汰。
 - 密钥只从环境变量/密钥管理注入；`config.local.toml`、`.env` 不入库。
 - 生产启用 TLS；Go 前面有 Nginx/负载均衡时，配置 `trusted_proxies` 与 `X-Forwarded-Proto`，Cookie `Secure` 才能正确工作。
 - 数据库/Redis/MinIO 不暴露公网；生产 compose 只暴露 app/Nginx 端口。

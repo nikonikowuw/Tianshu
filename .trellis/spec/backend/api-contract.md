@@ -189,7 +189,8 @@
 }
 ```
 
-- 依赖失败返回 `503`，`checks` 中标出失败项；不要泄露连接串/密码。
+- 关键依赖（`postgres`）失败返回 `503`，`checks` 中标出失败项；不要泄露连接串/密码。
+- `cache.driver=redis` 时 `checks` 额外包含 `redis`，属参考项：Redis 故障时标 `"error"` 但仍返回 `200`（所有副本共用同一 Redis，置 503 会同时摘除全部实例，而请求本身可降级：限流放行、权限回落 PostgreSQL）。
 - 容器编排只把 `/readyz` 作为 readiness，`/healthz` 作为 liveness。
 
 ## 10. 文档与契约测试

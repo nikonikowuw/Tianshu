@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,7 +16,6 @@ import (
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
 	"tianshu/internal/platform/database"
-	"tianshu/internal/platform/ratelimit"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/auditlog"
@@ -28,8 +26,6 @@ const (
 	userStatusDisabled            = "disabled"
 	maxLoginAccountRequestsPerMin = 10
 	loginAccountRateWindow        = time.Minute
-	accountRateMaxEntries         = 16384
-	failLockShardCount            = 64
 	maxUserAgentBytes             = 512
 	defaultSessionPurgeBatch      = int32(5000)
 )
@@ -50,9 +46,10 @@ type Service struct {
 	log            *slog.Logger
 	now            func() time.Time
 	purgeBatchSize int32
-	failLocks      [failLockShardCount]sync.Mutex
-	userRateLim    *ratelimit.FixedWindow
-	identRateLim   *ratelimit.FixedWindow
+	// probes holds per-identifier counters for logins with unknown identifiers. It is a separate store
+	// from cache (login throttling of real accounts) so identifier spraying cannot evict real-account
+	// counters from a bounded in-process store; with redis both point to the shared server.
+	probes cache.Cache
 }
 
 // NewService creates a PostgreSQL-backed auth Service.
@@ -75,6 +72,15 @@ func newServiceWithStore(cfg config.AuthConfig, s store, deps ServiceDeps) *Serv
 	if sessions == nil {
 		sessions = newSessionRegistryWithStore(s)
 	}
+	// Login throttling is a security baseline; never run without counter stores.
+	throttle := deps.Cache
+	if throttle == nil {
+		throttle = cache.NewMemory()
+	}
+	probes := deps.ProbeCache
+	if probes == nil {
+		probes = cache.NewMemory()
+	}
 	return &Service{
 		cfg:            cfg,
 		store:          s,
@@ -84,22 +90,13 @@ func newServiceWithStore(cfg config.AuthConfig, s store, deps ServiceDeps) *Serv
 		hasher:         deps.Hasher,
 		jwt:            deps.JWT,
 		tx:             deps.Tx,
-		cache:          deps.Cache,
+		cache:          throttle,
 		audit:          deps.Audit,
 		avatarSigner:   deps.AvatarSigner,
 		log:            log,
 		now:            time.Now,
 		purgeBatchSize: defaultSessionPurgeBatch,
-		userRateLim: ratelimit.NewFixedWindow(ratelimit.Config{
-			Limit:      maxLoginAccountRequestsPerMin,
-			Window:     loginAccountRateWindow,
-			MaxBuckets: accountRateMaxEntries,
-		}),
-		identRateLim: ratelimit.NewFixedWindow(ratelimit.Config{
-			Limit:      maxLoginAccountRequestsPerMin,
-			Window:     loginAccountRateWindow,
-			MaxBuckets: accountRateMaxEntries,
-		}),
+		probes:         probes,
 	}
 }
 
