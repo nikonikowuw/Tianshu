@@ -10,9 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tianshu/internal/modules/access"
-	"tianshu/internal/modules/auth"
+	"tianshu/internal/modules/account"
 	"tianshu/internal/modules/files"
-	"tianshu/internal/modules/identity"
 	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
@@ -67,13 +66,13 @@ func (a *App) registerRoutes() {
 	if a.filesHandler != nil {
 		a.filesHandler.RegisterPublicRoutes(publicV1)
 	}
-	if a.authHandler != nil {
-		a.authHandler.RegisterPublicRoutes(publicV1)
+	if a.accountHandler != nil {
+		a.accountHandler.RegisterPublicRoutes(publicV1)
 	}
 
 	if a.jwt != nil {
 		authedV1 := apiV1.Group("")
-		authedV1.Use(auth.RequireAuth(a.jwt))
+		authedV1.Use(account.RequireAuth(a.jwt))
 		if a.cfg.Server.APIRateLimit > 0 {
 			authedV1.Use(a.rateLimiter.Middleware(httpserver.RateLimitConfig{
 				Name:   "api-authed",
@@ -87,10 +86,15 @@ func (a *App) registerRoutes() {
 				},
 			}))
 		}
-		if a.authHandler != nil {
-			a.authHandler.RegisterRoutes(authedV1)
+		if a.accountHandler != nil && a.access != nil {
+			a.accountHandler.RegisterRoutes(authedV1, account.RoutePermissions{
+				RequireRead:   access.RequirePermission(a.access, access.PermUsersRead),
+				RequireCreate: access.RequirePermission(a.access, access.PermUsersCreate),
+				RequireUpdate: access.RequirePermission(a.access, access.PermUsersUpdate),
+				RequireDelete: access.RequirePermission(a.access, access.PermUsersDelete),
+			})
 		}
-		if a.accessHandler != nil && a.access != nil && a.auth != nil {
+		if a.accessHandler != nil && a.access != nil && a.activeCaller != nil {
 			a.accessHandler.RegisterRoutes(authedV1, access.RoutePermissions{
 				RequireRead:         access.RequirePermission(a.access, access.PermRolesRead),
 				RequireOptions:      access.RequireAnyPermission(a.access, access.PermUsersRead, access.PermRolesRead),
@@ -101,15 +105,7 @@ func (a *App) registerRoutes() {
 				RequireMenuCreate:   access.RequirePermission(a.access, access.PermMenusCreate),
 				RequireMenuUpdate:   access.RequirePermission(a.access, access.PermMenusUpdate),
 				RequireMenuDelete:   access.RequirePermission(a.access, access.PermMenusDelete),
-				RequireActiveCaller: auth.RequireActiveCaller(a.auth),
-			})
-		}
-		if a.identityHandler != nil && a.access != nil {
-			a.identityHandler.RegisterRoutes(authedV1, identity.RoutePermissions{
-				RequireRead:   access.RequirePermission(a.access, access.PermUsersRead),
-				RequireCreate: access.RequirePermission(a.access, access.PermUsersCreate),
-				RequireUpdate: access.RequirePermission(a.access, access.PermUsersUpdate),
-				RequireDelete: access.RequirePermission(a.access, access.PermUsersDelete),
+				RequireActiveCaller: account.RequireActiveCaller(a.activeCaller),
 			})
 		}
 		if a.auditHandler != nil && a.access != nil {
@@ -118,12 +114,12 @@ func (a *App) registerRoutes() {
 				access.RequirePermission(a.access, access.PermAuditRead),
 			)
 		}
-		if a.filesHandler != nil && a.access != nil && a.auth != nil {
+		if a.filesHandler != nil && a.access != nil && a.activeCaller != nil {
 			a.filesHandler.RegisterRoutes(authedV1, files.RoutePermissions{
 				RequireRead:         access.RequirePermission(a.access, access.PermFilesRead),
 				RequireUpload:       access.RequirePermission(a.access, access.PermFilesUpload),
 				RequireDelete:       access.RequirePermission(a.access, access.PermFilesDelete),
-				RequireActiveCaller: auth.RequireActiveCaller(a.auth),
+				RequireActiveCaller: account.RequireActiveCaller(a.activeCaller),
 			})
 		}
 		if a.dashboardHandler != nil && a.access != nil {

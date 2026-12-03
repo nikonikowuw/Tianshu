@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -340,6 +341,7 @@ func isModuleStoreFile(fileName string) bool {
 
 func isModuleHTTPFile(fileName string) bool {
 	return fileName == "handler.go" ||
+		(len(fileName) > len("handler_.go") && strings.HasPrefix(fileName, "handler_") && strings.HasSuffix(fileName, ".go")) ||
 		fileName == "router.go" ||
 		fileName == "request.go" ||
 		fileName == "middleware.go"
@@ -413,8 +415,7 @@ func TestAppNoAdapterBackfill(t *testing.T) {
 			t.Fatalf("parse %s: %v", name, err)
 		}
 		for _, pos := range findAdapterBackfills(fset, fileAST) {
-			t.Errorf("%s: adapter dependency backfilled after construction; split a store-only capability "+
-				"(e.g. auth.SessionRegistry / files.AvatarGateway) and construct it first instead", pos)
+			t.Errorf("%s: adapter dependency backfilled after construction; business modules must follow strict layered DAG boundaries", pos)
 		}
 	}
 }
@@ -422,9 +423,9 @@ func TestAppNoAdapterBackfill(t *testing.T) {
 func TestFindAdapterBackfillsDetectsViolation(t *testing.T) {
 	const src = `package app
 func wire() {
-	adapter := &identitySessionAdapter{}
+	adapter := &setupAccountAdapter{}
 	adapter.svc = nil
-	ok := &identitySessionAdapter{svc: nil}
+	ok := &setupAccountAdapter{svc: nil}
 	_ = ok
 }`
 	fset := token.NewFileSet()
@@ -435,6 +436,353 @@ func wire() {
 	if got := findAdapterBackfills(fset, fileAST); len(got) != 1 {
 		t.Fatalf("findAdapterBackfills() = %v, want exactly 1 violation", got)
 	}
+}
+
+// moduleLayers defines the strict domain dependency hierarchy for Tianshu.
+// Every cross-module dependency edge (consumer -> provider) wired in internal/app MUST satisfy:
+//
+//	moduleLayers[consumer] > moduleLayers[provider]
+//
+// This enforces a strict module-level DAG and prevents both compile-time and runtime dependency cycles.
+var moduleLayers = map[string]int{
+	"audit":     0, // Layer 0: cross-cutting audit sink (zero business dependencies)
+	"access":    1, // Layer 1: foundation RBAC & menu domain
+	"files":     1, // Layer 1: foundation object storage & media domain
+	"account":   2, // Layer 2: core account, auth, session & profile domain
+	"setup":     3, // Layer 3: bootstrap orchestration
+	"dashboard": 3, // Layer 3: read-only aggregation
+}
+
+// TestModuleLayerDAG verifies that every module directory has a declared architectural layer
+// and every cross-module dependency wired in internal/app points strictly downward.
+func TestModuleLayerDAG(t *testing.T) {
+	modulesRoot, err := filepath.Abs("../modules")
+	if err != nil {
+		t.Fatalf("resolve modules root: %v", err)
+	}
+	entries, err := os.ReadDir(modulesRoot)
+	if err != nil {
+		t.Fatalf("read internal/modules: %v", err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, ok := moduleLayers[e.Name()]; !ok {
+			t.Errorf("module %q is missing from moduleLayers in arch_test.go; declare its DAG layer explicitly", e.Name())
+		}
+	}
+
+	fset := token.NewFileSet()
+	adaptersAST, err := parser.ParseFile(fset, "adapters.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse adapters.go: %v", err)
+	}
+	appAST, err := parser.ParseFile(fset, "app.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse app.go: %v", err)
+	}
+
+	edges, violations := analyzeModuleLayerDAG(adaptersAST, appAST)
+	if len(edges) == 0 {
+		t.Fatal("expected at least one cross-module dependency edge in internal/app")
+	}
+	for _, msg := range violations {
+		t.Error(msg)
+	}
+}
+
+func TestModuleLayerDAGDetectsViolations(t *testing.T) {
+	t.Parallel()
+
+	parse := func(t *testing.T, name, src string) *ast.File {
+		t.Helper()
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		return f
+	}
+
+	cases := []struct {
+		name        string
+		adaptersSrc string
+		appSrc      string
+		wantSubstr  string
+	}{
+		{
+			name: "upward adapter edge violates DAG",
+			adaptersSrc: `package app
+type badAdapter struct { svc *account.Service }
+var _ files.SomePort = (*badAdapter)(nil)
+`,
+			appSrc:     `package app`,
+			wantSubstr: "layer violation (adapter:badAdapter): files (layer 1) must not depend on account (layer 2)",
+		},
+		{
+			name: "same-layer adapter edge violates DAG",
+			adaptersSrc: `package app
+type peerAdapter struct { svc *access.Service }
+var _ files.PeerPort = (*peerAdapter)(nil)
+`,
+			appSrc:     `package app`,
+			wantSubstr: "layer violation (adapter:peerAdapter): files (layer 1) must not depend on access (layer 1)",
+		},
+		{
+			name: "adapter without compile-time interface assertion is flagged",
+			adaptersSrc: `package app
+type uncheckedAdapter struct { svc *account.Service }
+`,
+			appSrc:     `package app`,
+			wantSubstr: "adapter uncheckedAdapter wraps module account but has no compile-time interface assertion",
+		},
+		{
+			name:        "direct upward ServiceDeps edge violates DAG",
+			adaptersSrc: `package app`,
+			appSrc: `package app
+func wire() {
+	accountSvc := account.NewService()
+	_ = files.NewService(files.ServiceDeps{Upstream: accountSvc})
+}
+`,
+			wantSubstr: "layer violation (direct:files.ServiceDeps): files (layer 1) must not depend on account (layer 2)",
+		},
+		{
+			name:        "inline adapter literal in ServiceDeps violates DAG",
+			adaptersSrc: `package app`,
+			appSrc: `package app
+func wire() {
+	accountSvc := account.NewService()
+	_ = files.NewService(files.ServiceDeps{Upstream: &inlineAdapter{svc: accountSvc}})
+}
+`,
+			wantSubstr: "layer violation (direct:files.ServiceDeps): files (layer 1) must not depend on account (layer 2)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, violations := analyzeModuleLayerDAG(parse(t, "adapters.go", tc.adaptersSrc), parse(t, "app.go", tc.appSrc))
+			for _, v := range violations {
+				if strings.Contains(v, tc.wantSubstr) {
+					return
+				}
+			}
+			t.Fatalf("violations = %v, want substring %q", violations, tc.wantSubstr)
+		})
+	}
+}
+
+type moduleEdge struct {
+	consumer string
+	provider string
+	source   string
+}
+
+func analyzeModuleLayerDAG(adaptersAST, appAST *ast.File) ([]moduleEdge, []string) {
+	edges, violations := collectAdapterEdges(adaptersAST)
+	edges = append(edges, collectDirectServiceDepsEdges(appAST)...)
+
+	for _, edge := range edges {
+		consumerLayer, okC := moduleLayers[edge.consumer]
+		providerLayer, okP := moduleLayers[edge.provider]
+		if !okC {
+			violations = append(violations, "unknown consumer module "+edge.consumer+" in edge "+edge.consumer+" -> "+edge.provider+" ("+edge.source+")")
+			continue
+		}
+		if !okP {
+			violations = append(violations, "unknown provider module "+edge.provider+" in edge "+edge.consumer+" -> "+edge.provider+" ("+edge.source+")")
+			continue
+		}
+		if consumerLayer <= providerLayer {
+			violations = append(violations,
+				"layer violation ("+edge.source+"): "+edge.consumer+" (layer "+strconv.Itoa(consumerLayer)+") must not depend on "+edge.provider+" (layer "+strconv.Itoa(providerLayer)+"); dependencies must flow strictly downward",
+			)
+		}
+	}
+	return edges, violations
+}
+
+// collectAdapterEdges extracts consumer -> provider edges from adapter structs and compile-time assertions in adapters.go.
+func collectAdapterEdges(fileAST *ast.File) ([]moduleEdge, []string) {
+	adapterProvider := make(map[string]string)
+	for _, decl := range fileAST.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok {
+				continue
+			}
+			for _, field := range st.Fields.List {
+				for _, name := range field.Names {
+					if name.Name != "svc" {
+						continue
+					}
+					if pkg := extractPackageName(field.Type); pkg != "" {
+						adapterProvider[ts.Name.Name] = pkg
+					}
+				}
+			}
+		}
+	}
+
+	var (
+		edges      []moduleEdge
+		violations []string
+		asserted   = make(map[string]bool)
+	)
+	for _, decl := range fileAST.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || vs.Type == nil || len(vs.Values) != 1 {
+				continue
+			}
+			consumerPkg := extractPackageName(vs.Type)
+			adapterType := extractAdapterTypeName(vs.Values[0])
+			if consumerPkg == "" || adapterType == "" {
+				continue
+			}
+			providerPkg, ok := adapterProvider[adapterType]
+			if !ok {
+				violations = append(violations, "adapter "+adapterType+" implements "+consumerPkg+" interface but has no `svc` field referencing a module")
+				continue
+			}
+			asserted[adapterType] = true
+			edges = append(edges, moduleEdge{
+				consumer: consumerPkg,
+				provider: providerPkg,
+				source:   "adapter:" + adapterType,
+			})
+		}
+	}
+	for adapterType, providerPkg := range adapterProvider {
+		if !asserted[adapterType] {
+			violations = append(violations, "adapter "+adapterType+" wraps module "+providerPkg+" but has no compile-time interface assertion (var _ <consumer>.<Interface> = (*"+adapterType+")(nil))")
+		}
+	}
+	return edges, violations
+}
+
+// collectDirectServiceDepsEdges extracts direct module -> module dependencies (and inline adapter
+// composite literals referencing module services) passed into <mod>.ServiceDeps{} in app.go.
+func collectDirectServiceDepsEdges(fileAST *ast.File) []moduleEdge {
+	varModule := make(map[string]string)
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) == 0 || len(assign.Rhs) != 1 {
+			return true
+		}
+		lhsIdent, ok := assign.Lhs[0].(*ast.Ident)
+		if !ok {
+			return true
+		}
+		call, ok := assign.Rhs[0].(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+			if pkgIdent, ok := sel.X.(*ast.Ident); ok {
+				if _, isMod := moduleLayers[pkgIdent.Name]; isMod {
+					varModule[lhsIdent.Name] = pkgIdent.Name
+				}
+			}
+		}
+		return true
+	})
+
+	var edges []moduleEdge
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		sel, ok := lit.Type.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ServiceDeps" {
+			return true
+		}
+		consumerPkg, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if _, isMod := moduleLayers[consumerPkg.Name]; !isMod {
+			return true
+		}
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			for _, providerPkg := range extractReferencedModuleVars(kv.Value, varModule) {
+				if providerPkg != consumerPkg.Name {
+					edges = append(edges, moduleEdge{
+						consumer: consumerPkg.Name,
+						provider: providerPkg,
+						source:   "direct:" + consumerPkg.Name + ".ServiceDeps",
+					})
+				}
+			}
+		}
+		return true
+	})
+	return edges
+}
+
+func extractReferencedModuleVars(expr ast.Expr, varModule map[string]string) []string {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		if mod, ok := varModule[v.Name]; ok {
+			return []string{mod}
+		}
+	case *ast.UnaryExpr:
+		return extractReferencedModuleVars(v.X, varModule)
+	case *ast.CompositeLit:
+		var mods []string
+		for _, elt := range v.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				mods = append(mods, extractReferencedModuleVars(kv.Value, varModule)...)
+			}
+		}
+		return mods
+	}
+	return nil
+}
+
+func extractPackageName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return extractPackageName(t.X)
+	case *ast.SelectorExpr:
+		if ident, ok := t.X.(*ast.Ident); ok {
+			return ident.Name
+		}
+	}
+	return ""
+}
+
+func extractAdapterTypeName(expr ast.Expr) string {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	fn := ast.Unparen(call.Fun)
+	if star, ok := fn.(*ast.StarExpr); ok {
+		if ident, ok := star.X.(*ast.Ident); ok {
+			return ident.Name
+		}
+	}
+	return ""
 }
 
 // findAdapterBackfills reports assignments of the form `<expr>.svc = ...`, the field every

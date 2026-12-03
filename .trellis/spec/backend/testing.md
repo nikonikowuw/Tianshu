@@ -138,7 +138,7 @@ make build                        # 验证 web embed
 
 - 前端独立 job：`pnpm install --frozen-lockfile`、`typecheck`、`lint`、`format:check`、`test`、`build`。
 - E2E job 依赖 Postgres 服务与前端构建；失败上传 trace。
-- 覆盖率不做硬性百分比；核心模块（auth/access/users/audit/files）必须有成功+失败+边界用例。
+- 覆盖率不做硬性百分比；核心模块（account/access/audit/files）必须有成功+失败+边界用例。
 
 ## 12. 反模式
 

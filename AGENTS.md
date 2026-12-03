@@ -2,7 +2,7 @@
 
 Tianshu 是一个单仓库全栈后台脚手架：`server/`（Go + Gin + PostgreSQL + sqlc + Goose）通过 `//go:embed` 嵌入 `web/`（Vite + React 19 + TypeScript + TanStack Router/Query/Table + Tailwind CSS v4 + shadcn/ui + Zustand），实现单二进制部署。
 
-> 当前状态：`server/` 与 `web/` 基础框架底座及 PRD M1–M9 核心业务切片已全部落地，涵盖 `access`（细粒度权限目录、RBAC 缓存中间件、角色 CRUD 与前端 `/roles` 权限矩阵页、动态菜单树管理与前端 `/menus` 页面）、`setup`（首次初始化向导）、`auth`（登录/Refresh 轮换与重放检测/软冷却/JWT 鉴权/过期会话清理，以及个人中心活跃会话管理 `/api/v1/profile/sessions*`）、`audit`（脱敏审计落库、保留期清理与前端 `/audit-logs` 只读检索页）、`identity`（用户 CRUD、超管/自我保护、前端 `/users` 管理页，以及个人中心 `/api/v1/profile`、`/api/v1/profile/password` 资料/头像/改密与前端 `/settings` 四栏设置页）、`files`（Local/S3 多驱动存储路由、内容嗅探白名单与头像纯 Go 重编码去 EXIF、HMAC 短时签名 URL + Bearer 流式下载、双写补偿 Janitor 与前端 `/files` 文件管理页）与 `dashboard`（`GET /api/v1/dashboard/summary` 实时聚合统计、UTC 趋势补零、近期审计动态与前端 `/` 仪表盘页）。部署默认单实例零 Redis 依赖（`cache.driver=memory`），切换 `cache.driver=redis`（配合 S3 或共享卷）即可多实例水平扩展。需求基线见 [docs/prd/prd.md](./docs/prd/prd.md)，所有技术与流程契约以 `.trellis/spec/` 为准。
+> 当前状态：`server/` 与 `web/` 基础框架底座及 PRD M1–M9 核心业务切片已全部落地，后端按严格无环分层 DAG 纵向组织：Layer 0 `audit`（脱敏审计落库、保留期清理与前端 `/audit-logs` 只读检索页）、Layer 1 `access`（细粒度权限目录、RBAC 缓存中间件、角色 CRUD 与前端 `/roles` 权限矩阵页、动态菜单树管理与前端 `/menus` 页面）与 `files`（Local/S3 多驱动存储路由、`purpose` 通用/头像隔离与 `uploader_username` 快照、内容嗅探白名单与头像纯 Go 重编码去 EXIF、HMAC 短时签名 URL + Bearer 流式下载、双写补偿 Janitor 与前端 `/files` 文件管理页）、Layer 2 `account`（统一登录/Refresh 轮换与重放检测/软冷却/JWT 鉴权/过期会话清理、用户 CRUD 与超管/自我保护及前端 `/users` 管理页、个人中心 `/api/v1/profile*` 资料/头像/改密/活跃会话管理与前端 `/settings` 四栏设置页）、Layer 3 `setup`（首次初始化向导）与 `dashboard`（`GET /api/v1/dashboard/summary` 实时聚合统计、UTC 趋势补零、近期审计动态与前端 `/` 仪表盘页）。部署默认单实例零 Redis 依赖（`cache.driver=memory`），切换 `cache.driver=redis`（配合 S3 或共享卷）即可多实例水平扩展。需求基线见 [docs/prd/prd.md](./docs/prd/prd.md)，所有技术与流程契约以 `.trellis/spec/` 为准。
 
 ## Spec 导航（动手前先读对应域）
 
@@ -15,7 +15,7 @@ Tianshu 是一个单仓库全栈后台脚手架：`server/`（Go + Gin + Postgre
 ## 全局不可协商红线
 
 1. **分支、PR 与评审**：严禁直接 push `main`；必须切独立功能分支开发，经自动化门禁与最多 3 轮循环 `review-fix`（第 1 轮全量，第 2/3 轮定向复检）后，**强制 Squash Merge** 合入 `main` 并删除分支。
-2. **后端架构与契约**：业务模块按 `identity`、`access`、`auth`、`audit`、`files`、`dashboard`、`setup` 纵向切分，严禁 `modules/*` 互导；事务只在 `service*.go` 经 `TxManager.WithinTx` / `WithinReadTx` 开启；所有 DB 访问走 `sqlc`；成功响应无信封，错误体固定 `{ code, message, errors? }`，`X-Request-Id` 只走响应头。
+2. **后端架构与契约**：业务模块按严格无环分层 DAG 纵向切分（Layer 0 `audit` ← Layer 1 `access`/`files` ← Layer 2 `account` ← Layer 3 `setup`/`dashboard`，由 `TestModuleLayerDAG` 守卫），严禁 `modules/*` 互导；事务只在 `service*.go` 经 `TxManager.WithinTx` / `WithinReadTx` 开启；所有 DB 访问走 `sqlc`；成功响应无信封，错误体固定 `{ code, message, errors? }`，`X-Request-Id` 只走响应头。
 3. **前端架构与体验**：Access Token 仅存内存；服务端状态走 TanStack Query；严禁跨 feature import、`components/ui/**` 零业务逻辑、`components/layout/**` 不直连 `auth-store`、路由守卫经 `RouterContext` 注入；组件复用 `shadcn-admin` 原生样式，可见文案全走 i18n。
 4. **单二进制前端嵌入**：前端构建产物经 `server/Makefile` 复制进 `server/internal/webui/dist` 后由 `internal/webui` 嵌入；保留 `.gitkeep`、不提交构建产物、`/api/*` 404 不得被 SPA fallback 吞掉。
 5. **生成文件禁手改**：`server/internal/modules/*/internal/dbgen/**`、`web/src/routeTree.gen.ts` 仅由工具生成并提交，禁止手工编辑。

@@ -15,10 +15,10 @@
 ├── Makefile                         # Go 服务侧开发与构建入口：dev/test/lint/sqlc/swagger/web-build/web-embed/server-build/build
 └── internal/
     ├── app/                         # 唯一装配中心（唯一允许同时 import platform 与 modules）
-    │   ├── app.go                   # 初始化底座、注册各模块 locales、统一模块编排与生命周期
-    │   ├── adapters.go              # 跨模块薄适配器（含编译期接口断言与错误映射）
+    │   ├── app.go                   # 初始化底座、注册各模块 locales、按分层 DAG 拓扑序编排与生命周期
+    │   ├── adapters.go              # 跨模块薄适配器（仅做 DTO 转换或错误语义映射，含编译期断言）
     │   ├── routes.go                # 统一管理 /api/v1 前缀、鉴权路由组、模块路由挂载与 SPA NoRoute
-    │   └── arch_test.go             # AST 架构守卫：包依赖方向、扁平模块布局、store/pgx 封装、embed 白名单与适配器禁止回填
+    │   └── arch_test.go             # AST 架构守卫：包依赖方向、模块分层 DAG、扁平布局、store/pgx 封装、embed 白名单与适配器禁止回填
     ├── webui/                       # 前端静态资源嵌入与 SPA fallback
     │   ├── webui.go                 # //go:embed all:dist + http.Handler
     │   └── dist/                    # 构建期由 web/dist 复制；提交 .gitkeep 占位，不提交构建产物
@@ -46,7 +46,7 @@
             ├── service.go           # 业务逻辑、状态校验与事务编排（WithinTx / WithinReadTx）；大模块可同包内聚拆分 service_<subfeature>.go
             ├── request.go           # HTTP 请求入参结构体与 binding 校验
             ├── response.go          # HTTP 响应出参结构体与模型转换函数
-            ├── handler.go           # 参数绑定、调用 service、c.Error(err) 收口与输出 DTO
+            ├── handler.go           # 参数绑定、调用 service、c.Error(err) 收口与输出 DTO；大模块可同包拆分 handler_<subfeature>.go
             ├── router.go            # 声明本模块相对路径与接口级权限，绑定私有 handler 方法
             └── *_test.go            # 本模块单元测试（与被测文件同目录就近放置）
 ```
@@ -69,14 +69,18 @@
 - 依赖声明固定写在 `<A>/deps.go` 中作为消费方窄接口：
   - 横切通用契约优先复用 `internal/shared/*`（如 `auditlog.Recorder` / `auditlog.Entry` / `auditlog.RequestMeta`、`authctx.Identity`），`internal/app` 可直接注入 `audit.Service` 等通用实现，避免重复包装适配器。
   - 接口方法涉及 `<B>` 领域结构体数据时，在 `<A>/deps.go` 定义 `<A>` 所需的精简结构体，并在 `internal/app/adapters.go` 中编写薄适配器完成 `<B>` 模型到 `<A>` 结构的转换。
-- 模块间**运行时对象图必须为 DAG**：`internal/app` 按拓扑序构造各组件，适配器在构造时即持有非 nil 依赖，**禁止构造后回填**（如 `adapter.svc = xxxSvc`，由 `arch_test.go` 的 `TestAppNoAdapterBackfill` 守卫）。
-- 出现双向需求时，由被依赖方把**不依赖对方的下层能力**在同包内拆为独立导出组件（文件 `service_<sub>.go`，只依赖本模块 store 等底层能力），先于消费方构造并注入；本模块 `Service` 经 `ServiceDeps` 接收同一实例（nil 时基于自身 store 回落构造）并委托调用。现有实例：`auth.SessionRegistry`（会话吊销/活跃校验/`FOR SHARE` 锁，供 identity 与 auth.Service 共享）、`files.AvatarGateway`（头像校验加锁与短时签名 URL，供 identity 与 auth 共享）。不使用事件或延迟注册回调掩盖环。
+- 模块间**必须构成严格分层 DAG（禁止模块级循环依赖，禁止同层互指与下层反指上层）**：
+  - **Layer 0（横切审计底座）**：`audit`（零业务模块依赖）
+  - **Layer 1（基础能力域）**：`access`、`files`（仅可依赖 Layer 0）
+  - **Layer 2（核心账户域）**：`account`（合并原 `identity` + `auth`，统一拥有 `users` / `user_sessions` / `refresh_token_history`，仅可依赖 Layer 0/1）
+  - **Layer 3（编排与只读聚合域）**：`setup`、`dashboard`（仅可依赖 Layer 0/1/2）
+- `internal/app` 按拓扑序逐层构造各模块，适配器只在需要跨模块 DTO 转换或错误语义映射时编写，且在构造时即持有非 nil 依赖、**禁止构造后回填**。上述规则由 `internal/app/arch_test.go` 中的 `TestModuleLayerDAG` 与 `TestAppNoAdapterBackfill` 自动守卫；严禁为绕开环依赖在模块内拆分独立补丁网关或事件回调。
 
 ### 模块内调用链与可见性
 
-- 严格单向调用：`router.go` → `handler.go` → `service.go` → `store.go` → `internal/dbgen`。
-- **必须导出**：`Service`、`NewService`、`Handler`、`NewHandler`、`LocalesFS`、`RegisterRoutes`（如需公开接口则另增 `RegisterPublicRoutes`）、按上文拆出的导出下层组件及其构造函数（如 `SessionRegistry` / `NewSessionRegistry`、`AvatarGateway` / `NewAvatarGateway`）、供 `app` 适配或测试引用的领域模型、错误码与 `deps.go` 中的消费方窄接口/局部结构（用于 `ServiceDeps` 注入与 `internal/app/adapters.go` 编译期接口断言）。
-- **必须私有（小写）**：`store` 结构体及 `newStore`（仅在 `NewService` 或按上文拆出的导出下层组件构造函数如 `NewSessionRegistry` / `NewAvatarGateway` 内部实例化）、`request.go`/`response.go` 结构体、`handler.go` 中的具体接口方法。
+- 严格单向调用：`router.go` → `handler*.go` → `service*.go` → `store*.go` → `internal/dbgen`。
+- **必须导出**：`Service`、`NewService`、`Handler`、`NewHandler`、`LocalesFS`、`RegisterRoutes`（如需公开接口则另增 `RegisterPublicRoutes`）、供 `app` 适配或测试引用的领域模型、错误码与 `deps.go` 中的消费方窄接口/局部结构（用于 `ServiceDeps` 注入与 `internal/app/adapters.go` 编译期接口断言）。
+- **必须私有（小写）**：`store` 结构体及 `newStore`（仅在 `NewService` 内部实例化）、`request.go`/`response.go` 结构体、`handler*.go` 中的具体接口方法。
 
 ## 3. 运行时收口契约
 

@@ -102,8 +102,8 @@ func (s *urlSigner) computeMAC(encodedPayload string) []byte {
 	return mac.Sum(nil)
 }
 
-// signedURLIssuer turns a ready file record into a short-lived signed URL path. It is shared by
-// Service and AvatarGateway so signing rules (disposition, TTL, path prefix) have one implementation.
+// signedURLIssuer turns a ready file record into a short-lived signed URL path,
+// centralizing signing rules (disposition, TTL, path prefix) for both general files and avatars.
 type signedURLIssuer struct {
 	signer     *urlSigner
 	ttl        time.Duration

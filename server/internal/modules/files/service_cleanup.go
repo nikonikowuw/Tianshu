@@ -10,30 +10,21 @@ import (
 	"tianshu/internal/shared/auditlog"
 )
 
-// Delete removes a file after verifying no active user avatar references it.
+// Delete removes a general managed file. Avatar assets are isolated from general file management
+// and reclaimed via ScheduleAvatarDelete when users change or clear their profile avatar.
 // Metadata transitions to "deleting" in a transaction with an audit entry first; physical storage
 // deletion runs immediately after commit, and any storage failure is retried by CleanupOrphans.
 func (s *Service) Delete(ctx context.Context, input DeleteInput) error {
 	var target File
-	actorUsername := s.resolveUsername(ctx, input.ActorID, input.ActorUsername)
+	actorUsername := resolveUsername(ctx, input.ActorID, input.ActorUsername)
 
 	err := s.runInTx(ctx, func(txCtx context.Context) error {
-		rec, lockErr := s.store.GetFileByIDForUpdate(txCtx, input.FileID)
+		rec, lockErr := s.store.GetGeneralFileByIDForUpdate(txCtx, input.FileID)
 		if errors.Is(lockErr, errRecordNotFound) || (lockErr == nil && rec.Status != StatusReady) {
 			return errFileNotFound()
 		}
 		if lockErr != nil {
 			return apperr.Internal(fmt.Errorf("lock file for delete: %w", lockErr))
-		}
-
-		if s.avatarRef != nil {
-			inUse, refErr := s.avatarRef.IsAvatarFileInUse(txCtx, rec.ID)
-			if refErr != nil {
-				return apperr.Internal(fmt.Errorf("check avatar reference: %w", refErr))
-			}
-			if inUse {
-				return errFileInUse()
-			}
 		}
 
 		if markErr := s.store.MarkFileStatus(txCtx, rec.ID, StatusDeleting); markErr != nil {

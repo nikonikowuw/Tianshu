@@ -21,8 +21,11 @@ type store interface {
 	InsertPendingFile(ctx context.Context, rec File) (File, error)
 	MarkFileReady(ctx context.Context, id uuid.UUID) (File, error)
 	MarkFileStatus(ctx context.Context, id uuid.UUID, status string) error
+	MarkAvatarDeleting(ctx context.Context, id uuid.UUID) (bool, error)
 	GetReadyFileByID(ctx context.Context, id uuid.UUID) (File, error)
-	GetFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File, error)
+	GetReadyGeneralFileByID(ctx context.Context, id uuid.UUID) (File, error)
+	GetReadyAvatarFileByID(ctx context.Context, id uuid.UUID) (File, error)
+	GetGeneralFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File, error)
 	GetFileByIDForShare(ctx context.Context, id uuid.UUID) (File, error)
 	ClaimExpiredPendingFile(ctx context.Context, id uuid.UUID, pendingCutoff time.Time) (bool, error)
 	TouchCleanupCandidate(ctx context.Context, id uuid.UUID) error
@@ -47,15 +50,21 @@ func (s *pgStore) queries(ctx context.Context) *dbgen.Queries {
 }
 
 func (s *pgStore) InsertPendingFile(ctx context.Context, rec File) (File, error) {
+	purpose := rec.Purpose
+	if purpose == "" {
+		purpose = PurposeGeneral
+	}
 	row, err := s.queries(ctx).InsertPendingFile(ctx, dbgen.InsertPendingFileParams{
-		ID:            rec.ID,
-		UploaderID:    ptrToNullUUID(rec.UploaderID),
-		StorageDriver: rec.StorageDriver,
-		ObjectKey:     rec.ObjectKey,
-		OriginalName:  rec.OriginalName,
-		MimeType:      rec.MIMEType,
-		SizeBytes:     rec.SizeBytes,
-		Sha256:        rec.SHA256,
+		ID:               rec.ID,
+		UploaderID:       ptrToNullUUID(rec.UploaderID),
+		UploaderUsername: rec.UploaderUsername,
+		Purpose:          purpose,
+		StorageDriver:    rec.StorageDriver,
+		ObjectKey:        rec.ObjectKey,
+		OriginalName:     rec.OriginalName,
+		MimeType:         rec.MIMEType,
+		SizeBytes:        rec.SizeBytes,
+		Sha256:           rec.SHA256,
 	})
 	if err != nil {
 		return File{}, err
@@ -81,6 +90,14 @@ func (s *pgStore) MarkFileStatus(ctx context.Context, id uuid.UUID, status strin
 	})
 }
 
+func (s *pgStore) MarkAvatarDeleting(ctx context.Context, id uuid.UUID) (bool, error) {
+	rows, err := s.queries(ctx).MarkAvatarDeleting(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
 func (s *pgStore) GetReadyFileByID(ctx context.Context, id uuid.UUID) (File, error) {
 	row, err := s.queries(ctx).GetReadyFileByID(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -92,8 +109,30 @@ func (s *pgStore) GetReadyFileByID(ctx context.Context, id uuid.UUID) (File, err
 	return mapFileRow(row), nil
 }
 
-func (s *pgStore) GetFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File, error) {
-	row, err := s.queries(ctx).GetFileByIDForUpdate(ctx, id)
+func (s *pgStore) GetReadyGeneralFileByID(ctx context.Context, id uuid.UUID) (File, error) {
+	row, err := s.queries(ctx).GetReadyGeneralFileByID(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return File{}, errRecordNotFound
+	}
+	if err != nil {
+		return File{}, err
+	}
+	return mapFileRow(row), nil
+}
+
+func (s *pgStore) GetReadyAvatarFileByID(ctx context.Context, id uuid.UUID) (File, error) {
+	row, err := s.queries(ctx).GetReadyAvatarFileByID(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return File{}, errRecordNotFound
+	}
+	if err != nil {
+		return File{}, err
+	}
+	return mapFileRow(row), nil
+}
+
+func (s *pgStore) GetGeneralFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File, error) {
+	row, err := s.queries(ctx).GetGeneralFileByIDForUpdate(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return File{}, errRecordNotFound
 	}
@@ -185,23 +224,33 @@ func (s *pgStore) ListCleanupCandidates(ctx context.Context, drivers []string, p
 }
 
 func mapFileRow(r dbgen.File) File {
-	var uploaderID *uuid.UUID
+	var (
+		uploaderID *uuid.UUID
+		uploader   *UploaderRef
+	)
 	if r.UploaderID.Valid {
 		uid := r.UploaderID.UUID
 		uploaderID = &uid
+		uploader = &UploaderRef{
+			ID:       uid,
+			Username: r.UploaderUsername,
+		}
 	}
 	return File{
-		ID:            r.ID,
-		UploaderID:    uploaderID,
-		StorageDriver: r.StorageDriver,
-		ObjectKey:     r.ObjectKey,
-		OriginalName:  r.OriginalName,
-		MIMEType:      r.MimeType,
-		SizeBytes:     r.SizeBytes,
-		SHA256:        r.Sha256,
-		Status:        r.Status,
-		CreatedAt:     r.CreatedAt.Time.UTC(),
-		UpdatedAt:     r.UpdatedAt.Time.UTC(),
+		ID:               r.ID,
+		UploaderID:       uploaderID,
+		UploaderUsername: r.UploaderUsername,
+		Uploader:         uploader,
+		Purpose:          r.Purpose,
+		StorageDriver:    r.StorageDriver,
+		ObjectKey:        r.ObjectKey,
+		OriginalName:     r.OriginalName,
+		MIMEType:         r.MimeType,
+		SizeBytes:        r.SizeBytes,
+		SHA256:           r.Sha256,
+		Status:           r.Status,
+		CreatedAt:        r.CreatedAt.Time.UTC(),
+		UpdatedAt:        r.UpdatedAt.Time.UTC(),
 	}
 }
 

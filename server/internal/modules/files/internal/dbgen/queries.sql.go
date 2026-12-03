@@ -37,7 +37,8 @@ func (q *Queries) ClaimExpiredPendingFile(ctx context.Context, arg ClaimExpiredP
 const countReadyFiles = `-- name: CountReadyFiles :one
 SELECT count(*)::bigint
 FROM files
-WHERE status = 'ready'
+WHERE purpose = 'general'
+  AND status = 'ready'
   AND ($1::text = '' OR original_name ILIKE '%' || $1::text || '%' ESCAPE '\')
   AND (cardinality($2::text[]) = 0 OR mime_type = ANY($2::text[]))
   AND (cardinality($3::text[]) = 0 OR storage_driver = ANY($3::text[]))
@@ -82,7 +83,7 @@ func (q *Queries) DeleteFileRow(ctx context.Context, id uuid.UUID) (int64, error
 }
 
 const getFileByIDForShare = `-- name: GetFileByIDForShare :one
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE id = $1
 FOR SHARE
@@ -103,19 +104,22 @@ func (q *Queries) GetFileByIDForShare(ctx context.Context, id uuid.UUID) (File, 
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
 	)
 	return i, err
 }
 
-const getFileByIDForUpdate = `-- name: GetFileByIDForUpdate :one
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+const getGeneralFileByIDForUpdate = `-- name: GetGeneralFileByIDForUpdate :one
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE id = $1
+  AND purpose = 'general'
 FOR UPDATE
 `
 
-func (q *Queries) GetFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File, error) {
-	row := q.db.QueryRow(ctx, getFileByIDForUpdate, id)
+func (q *Queries) GetGeneralFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File, error) {
+	row := q.db.QueryRow(ctx, getGeneralFileByIDForUpdate, id)
 	var i File
 	err := row.Scan(
 		&i.ID,
@@ -129,12 +133,43 @@ func (q *Queries) GetFileByIDForUpdate(ctx context.Context, id uuid.UUID) (File,
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
+	)
+	return i, err
+}
+
+const getReadyAvatarFileByID = `-- name: GetReadyAvatarFileByID :one
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
+FROM files
+WHERE id = $1
+  AND purpose = 'avatar'
+  AND status = 'ready'
+`
+
+func (q *Queries) GetReadyAvatarFileByID(ctx context.Context, id uuid.UUID) (File, error) {
+	row := q.db.QueryRow(ctx, getReadyAvatarFileByID, id)
+	var i File
+	err := row.Scan(
+		&i.ID,
+		&i.UploaderID,
+		&i.StorageDriver,
+		&i.ObjectKey,
+		&i.OriginalName,
+		&i.MimeType,
+		&i.SizeBytes,
+		&i.Sha256,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
 	)
 	return i, err
 }
 
 const getReadyFileByID = `-- name: GetReadyFileByID :one
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE id = $1
   AND status = 'ready'
@@ -155,6 +190,37 @@ func (q *Queries) GetReadyFileByID(ctx context.Context, id uuid.UUID) (File, err
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
+	)
+	return i, err
+}
+
+const getReadyGeneralFileByID = `-- name: GetReadyGeneralFileByID :one
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
+FROM files
+WHERE id = $1
+  AND purpose = 'general'
+  AND status = 'ready'
+`
+
+func (q *Queries) GetReadyGeneralFileByID(ctx context.Context, id uuid.UUID) (File, error) {
+	row := q.db.QueryRow(ctx, getReadyGeneralFileByID, id)
+	var i File
+	err := row.Scan(
+		&i.ID,
+		&i.UploaderID,
+		&i.StorageDriver,
+		&i.ObjectKey,
+		&i.OriginalName,
+		&i.MimeType,
+		&i.SizeBytes,
+		&i.Sha256,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
 	)
 	return i, err
 }
@@ -163,6 +229,8 @@ const insertPendingFile = `-- name: InsertPendingFile :one
 INSERT INTO files (
     id,
     uploader_id,
+    uploader_username,
+    purpose,
     storage_driver,
     object_key,
     original_name,
@@ -173,25 +241,29 @@ INSERT INTO files (
     created_at,
     updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', now(), now())
-RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', now(), now())
+RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 `
 
 type InsertPendingFileParams struct {
-	ID            uuid.UUID
-	UploaderID    uuid.NullUUID
-	StorageDriver string
-	ObjectKey     string
-	OriginalName  string
-	MimeType      string
-	SizeBytes     int64
-	Sha256        string
+	ID               uuid.UUID
+	UploaderID       uuid.NullUUID
+	UploaderUsername string
+	Purpose          string
+	StorageDriver    string
+	ObjectKey        string
+	OriginalName     string
+	MimeType         string
+	SizeBytes        int64
+	Sha256           string
 }
 
 func (q *Queries) InsertPendingFile(ctx context.Context, arg InsertPendingFileParams) (File, error) {
 	row := q.db.QueryRow(ctx, insertPendingFile,
 		arg.ID,
 		arg.UploaderID,
+		arg.UploaderUsername,
+		arg.Purpose,
 		arg.StorageDriver,
 		arg.ObjectKey,
 		arg.OriginalName,
@@ -212,12 +284,14 @@ func (q *Queries) InsertPendingFile(ctx context.Context, arg InsertPendingFilePa
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
 	)
 	return i, err
 }
 
 const listCleanupCandidates = `-- name: ListCleanupCandidates :many
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE storage_driver = ANY($1::text[])
   AND (
@@ -262,6 +336,8 @@ func (q *Queries) ListCleanupCandidates(ctx context.Context, arg ListCleanupCand
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Purpose,
+			&i.UploaderUsername,
 		); err != nil {
 			return nil, err
 		}
@@ -274,9 +350,10 @@ func (q *Queries) ListCleanupCandidates(ctx context.Context, arg ListCleanupCand
 }
 
 const listReadyFiles = `-- name: ListReadyFiles :many
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
-WHERE status = 'ready'
+WHERE purpose = 'general'
+  AND status = 'ready'
   AND ($1::text = '' OR original_name ILIKE '%' || $1::text || '%' ESCAPE '\')
   AND (cardinality($2::text[]) = 0 OR mime_type = ANY($2::text[]))
   AND (cardinality($3::text[]) = 0 OR storage_driver = ANY($3::text[]))
@@ -339,6 +416,8 @@ func (q *Queries) ListReadyFiles(ctx context.Context, arg ListReadyFilesParams) 
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Purpose,
+			&i.UploaderUsername,
 		); err != nil {
 			return nil, err
 		}
@@ -350,13 +429,30 @@ func (q *Queries) ListReadyFiles(ctx context.Context, arg ListReadyFilesParams) 
 	return items, nil
 }
 
+const markAvatarDeleting = `-- name: MarkAvatarDeleting :execrows
+UPDATE files
+SET status = 'deleting',
+    updated_at = now()
+WHERE id = $1
+  AND purpose = 'avatar'
+  AND status = 'ready'
+`
+
+func (q *Queries) MarkAvatarDeleting(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, markAvatarDeleting, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const markFileReady = `-- name: MarkFileReady :one
 UPDATE files
 SET status = 'ready',
     updated_at = now()
 WHERE id = $1
   AND status = 'pending'
-RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 `
 
 func (q *Queries) MarkFileReady(ctx context.Context, id uuid.UUID) (File, error) {
@@ -374,6 +470,8 @@ func (q *Queries) MarkFileReady(ctx context.Context, id uuid.UUID) (File, error)
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Purpose,
+		&i.UploaderUsername,
 	)
 	return i, err
 }

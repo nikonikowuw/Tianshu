@@ -54,12 +54,9 @@ type Service struct {
 	store               store
 	storage             *storage.Registry
 	tx                  TxRunner
-	actors              ActorResolver
-	avatarRef           AvatarRefChecker
 	audit               auditlog.Recorder
 	log                 *slog.Logger
 	issuer              signedURLIssuer
-	avatars             *AvatarGateway
 	maxFileSizeBytes    int64
 	maxAvatarSizeBytes  int64
 	uploadRateLimitPerM int
@@ -109,21 +106,13 @@ func newServiceWithStore(
 	}
 
 	allowedMIMETypes := buildAllowedMIMEMap(cfg.AllowedMIMETypes)
-	issuer := newSignedURLIssuer(cfg)
-	avatars := deps.Avatars
-	if avatars == nil {
-		avatars = newAvatarGatewayWithStore(s, issuer)
-	}
 	return &Service{
 		store:               s,
 		storage:             reg,
 		tx:                  deps.Tx,
-		actors:              deps.Actors,
-		avatarRef:           deps.AvatarRef,
 		audit:               deps.Audit,
 		log:                 log,
-		issuer:              issuer,
-		avatars:             avatars,
+		issuer:              newSignedURLIssuer(cfg),
 		maxFileSizeBytes:    maxFile,
 		maxAvatarSizeBytes:  maxAvatar,
 		uploadRateLimitPerM: uploadRateLimit,
@@ -182,10 +171,10 @@ func (s *Service) Upload(ctx context.Context, input UploadInput) (File, error) {
 	}
 	defer prepared.Close()
 
-	return s.persistPreparedUpload(ctx, prepared, "", auditActionUpload, input.UploaderID, input.UploaderUsername, input.Meta)
+	return s.persistPreparedUpload(ctx, prepared, PurposeGeneral, "", auditActionUpload, input.UploaderID, input.UploaderUsername, input.Meta)
 }
 
-// UploadAvatar validates an image, strips EXIF via pure-Go re-encoding (<=512px PNG), and stores it.
+// UploadAvatar validates an image, strips EXIF via pure-Go re-encoding (<=512px PNG), and stores it as an avatar asset.
 func (s *Service) UploadAvatar(ctx context.Context, input UploadInput) (File, error) {
 	if input.UploaderID == nil || *input.UploaderID == uuid.Nil {
 		return File{}, apperr.Unauthorized(apperr.CodeUnauthorized)
@@ -201,23 +190,68 @@ func (s *Service) UploadAvatar(ctx context.Context, input UploadInput) (File, er
 	}
 	defer prepared.Close()
 
-	return s.persistPreparedUpload(ctx, prepared, "avatars", auditActionUploadAvatar, input.UploaderID, input.UploaderUsername, input.Meta)
+	return s.persistPreparedUpload(ctx, prepared, PurposeAvatar, "avatars", auditActionUploadAvatar, input.UploaderID, input.UploaderUsername, input.Meta)
 }
 
 // ValidateAndLockAvatarFile acquires a FOR SHARE row lock on fileID within the caller's
-// transaction and verifies that it is a ready avatar image uploaded by ownerID.
+// transaction and verifies that it is a ready avatar asset uploaded by ownerID.
 func (s *Service) ValidateAndLockAvatarFile(ctx context.Context, fileID, ownerID uuid.UUID) error {
-	return s.avatars.ValidateAndLockAvatarFile(ctx, fileID, ownerID)
+	if fileID == uuid.Nil || ownerID == uuid.Nil {
+		return errFileNotFound()
+	}
+	rec, err := s.store.GetFileByIDForShare(ctx, fileID)
+	if errors.Is(err, errRecordNotFound) {
+		return errFileNotFound()
+	}
+	if err != nil {
+		return apperr.Internal(fmt.Errorf("lock avatar file %s: %w", fileID, err))
+	}
+	if rec.Purpose != PurposeAvatar ||
+		rec.Status != StatusReady ||
+		!isAllowedImageMIME(rec.MIMEType) ||
+		!strings.HasPrefix(rec.ObjectKey, "avatars/") ||
+		rec.UploaderID == nil ||
+		*rec.UploaderID != ownerID {
+		return errFileNotFound()
+	}
+	return nil
 }
 
-// SignAvatarURL mints a short-lived inline signed URL path for a ready avatar file.
+// SignAvatarURL mints a short-lived inline signed URL path for a ready avatar asset.
 func (s *Service) SignAvatarURL(ctx context.Context, fileID uuid.UUID) (string, error) {
-	return s.avatars.signAvatarURLAt(ctx, fileID, s.now())
+	if fileID == uuid.Nil {
+		return "", nil
+	}
+	rec, err := s.store.GetReadyAvatarFileByID(ctx, fileID)
+	if errors.Is(err, errRecordNotFound) {
+		return "", errFileNotFound()
+	}
+	if err != nil {
+		return "", apperr.Internal(fmt.Errorf("get avatar file for signed url: %w", err))
+	}
+	res, err := s.issuer.issue(rec, DispositionInline, s.now())
+	if err != nil {
+		return "", err
+	}
+	return res.URL, nil
+}
+
+// ScheduleAvatarDelete marks a superseded ready avatar asset as deleting within the caller's
+// transaction so the orphan janitor removes its storage object and metadata row asynchronously.
+func (s *Service) ScheduleAvatarDelete(ctx context.Context, fileID uuid.UUID) error {
+	if fileID == uuid.Nil {
+		return nil
+	}
+	if _, err := s.store.MarkAvatarDeleting(ctx, fileID); err != nil {
+		return apperr.Internal(fmt.Errorf("mark avatar file %s deleting: %w", fileID, err))
+	}
+	return nil
 }
 
 func (s *Service) persistPreparedUpload(
 	ctx context.Context,
 	prepared *preparedUpload,
+	purpose string,
 	keyPrefix string,
 	auditAction string,
 	uploaderID *uuid.UUID,
@@ -239,17 +273,20 @@ func (s *Service) persistPreparedUpload(
 		objectKey = keyPrefix + "/" + objectKey
 	}
 
+	actorUsername := resolveUsername(ctx, uploaderID, uploaderUsername)
 	activeStore := s.storage.Default()
 	pending := File{
-		ID:            id,
-		UploaderID:    cloneUUIDPtr(uploaderID),
-		StorageDriver: activeStore.Driver(),
-		ObjectKey:     objectKey,
-		OriginalName:  prepared.originalName,
-		MIMEType:      prepared.mimeType,
-		SizeBytes:     prepared.sizeBytes,
-		SHA256:        prepared.sha256,
-		Status:        StatusPending,
+		ID:               id,
+		UploaderID:       cloneUUIDPtr(uploaderID),
+		UploaderUsername: actorUsername,
+		Purpose:          purpose,
+		StorageDriver:    activeStore.Driver(),
+		ObjectKey:        objectKey,
+		OriginalName:     prepared.originalName,
+		MIMEType:         prepared.mimeType,
+		SizeBytes:        prepared.sizeBytes,
+		SHA256:           prepared.sha256,
+		Status:           StatusPending,
 	}
 
 	// Phase 1: persist pending metadata row before writing binary bytes so failed writes stay trackable.
@@ -265,7 +302,6 @@ func (s *Service) persistPreparedUpload(
 
 	// Phase 3: promote status to ready and record audit atomically.
 	var ready File
-	actorUsername := s.resolveUsername(ctx, uploaderID, uploaderUsername)
 	err = s.runInTx(ctx, func(txCtx context.Context) error {
 		var markErr error
 		ready, markErr = s.store.MarkFileReady(txCtx, id)
@@ -300,7 +336,7 @@ func (s *Service) persistPreparedUpload(
 		return File{}, err
 	}
 
-	if uploaderID != nil && *uploaderID != uuid.Nil {
+	if uploaderID != nil && *uploaderID != uuid.Nil && ready.Uploader == nil {
 		ready.Uploader = &UploaderRef{
 			ID:       *uploaderID,
 			Username: actorUsername,
@@ -364,7 +400,7 @@ func (s *Service) runInTx(ctx context.Context, fn func(ctx context.Context) erro
 	return nil
 }
 
-func (s *Service) resolveUsername(ctx context.Context, userID *uuid.UUID, explicit string) string {
+func resolveUsername(ctx context.Context, userID *uuid.UUID, explicit string) string {
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
 		return trimmed
 	}
@@ -374,55 +410,7 @@ func (s *Service) resolveUsername(ctx context.Context, userID *uuid.UUID, explic
 	if id, ok := authctx.IdentityFromContext(ctx); ok && id.UserID == *userID && strings.TrimSpace(id.Username) != "" {
 		return strings.TrimSpace(id.Username)
 	}
-	if s.actors == nil {
-		return ""
-	}
-	names, err := s.actors.ListUsernamesByIDs(ctx, []uuid.UUID{*userID})
-	if err != nil {
-		s.ctxLog(ctx).Warn("failed to resolve actor username for file audit",
-			"user_id", userID.String(),
-			"error", err,
-		)
-		return ""
-	}
-	return names[*userID]
-}
-
-func (s *Service) hydrateUploaders(ctx context.Context, items []File) {
-	if s.actors == nil || len(items) == 0 {
-		return
-	}
-	idSet := make(map[uuid.UUID]struct{}, len(items))
-	ids := make([]uuid.UUID, 0, len(items))
-	for _, item := range items {
-		if item.UploaderID == nil || *item.UploaderID == uuid.Nil {
-			continue
-		}
-		uid := *item.UploaderID
-		if _, exists := idSet[uid]; !exists {
-			idSet[uid] = struct{}{}
-			ids = append(ids, uid)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-
-	names, err := s.actors.ListUsernamesByIDs(ctx, ids)
-	if err != nil {
-		s.ctxLog(ctx).Warn("failed to resolve file uploader usernames", "error", err)
-		return
-	}
-	for i := range items {
-		if items[i].UploaderID == nil || *items[i].UploaderID == uuid.Nil {
-			continue
-		}
-		uid := *items[i].UploaderID
-		items[i].Uploader = &UploaderRef{
-			ID:       uid,
-			Username: names[uid],
-		}
-	}
+	return ""
 }
 
 func cloneUUIDPtr(id *uuid.UUID) *uuid.UUID {

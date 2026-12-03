@@ -8,16 +8,15 @@ import (
 	"github.com/google/uuid"
 
 	"tianshu/internal/modules/access"
-	"tianshu/internal/modules/auth"
+	"tianshu/internal/modules/account"
 	"tianshu/internal/modules/files"
-	"tianshu/internal/modules/identity"
 	"tianshu/internal/modules/setup"
 	"tianshu/internal/shared/apperr"
 )
 
-func TestIdentityFilesAdapterMapsNotFoundToDomainErr(t *testing.T) {
-	if got := mapValidateAvatarFileErr(apperr.NotFound(files.ErrCodeNotFound)); got != identity.ErrInvalidAvatarFile {
-		t.Fatalf("mapValidateAvatarFileErr(FILES_NOT_FOUND) = %v, want identity.ErrInvalidAvatarFile", got)
+func TestAccountFilesAdapterMapsNotFoundToDomainErr(t *testing.T) {
+	if got := mapValidateAvatarFileErr(apperr.NotFound(files.ErrCodeNotFound)); got != account.ErrInvalidAvatarFile {
+		t.Fatalf("mapValidateAvatarFileErr(FILES_NOT_FOUND) = %v, want account.ErrInvalidAvatarFile", got)
 	}
 	other := apperr.Internal(context.Canceled)
 	if got := mapValidateAvatarFileErr(other); got != other {
@@ -25,14 +24,14 @@ func TestIdentityFilesAdapterMapsNotFoundToDomainErr(t *testing.T) {
 	}
 }
 
-func TestIdentityAccessAdapterMapsMissingRoleToValidationError(t *testing.T) {
+func TestAccountAccessAdapterMapsMissingRoleToValidationError(t *testing.T) {
 	// Verify the adapter maps ACCESS_ROLE_NOT_FOUND into 422 roleIds: USERS_INVALID_ROLE.
 	mapped := mapReplaceUserRolesErr(apperr.NotFound(access.ErrCodeRoleNotFound))
 	appErr, ok := apperr.As(mapped)
 	if !ok || appErr.Status != http.StatusUnprocessableEntity {
 		t.Fatalf("mapped error = %+v, want 422 VALIDATION_FAILED", mapped)
 	}
-	if len(appErr.Fields) != 1 || appErr.Fields[0].Field != "roleIds" || appErr.Fields[0].Message != identity.ErrCodeInvalidRole {
+	if len(appErr.Fields) != 1 || appErr.Fields[0].Field != "roleIds" || appErr.Fields[0].Message != account.ErrCodeInvalidRole {
 		t.Fatalf("unexpected field errors: %+v", appErr.Fields)
 	}
 
@@ -42,9 +41,9 @@ func TestIdentityAccessAdapterMapsMissingRoleToValidationError(t *testing.T) {
 	}
 }
 
-func TestToIdentityRoleRefsPreservesFields(t *testing.T) {
+func TestToAccountRoleRefsPreservesFields(t *testing.T) {
 	id := uuid.New()
-	got := toIdentityRoleRefs([]access.RoleRef{{
+	got := toAccountRoleRefs([]access.RoleRef{{
 		ID:       id,
 		Code:     "admin",
 		Name:     "Admin",
@@ -62,7 +61,6 @@ func TestToIdentityRoleRefsPreservesFields(t *testing.T) {
 func TestAdaptersRejectNilServices(t *testing.T) {
 	ctx := t.Context()
 	uid := uuid.New()
-	sid := uuid.New()
 
 	assertInternal := func(t *testing.T, name string, err error) {
 		t.Helper()
@@ -72,8 +70,10 @@ func TestAdaptersRejectNilServices(t *testing.T) {
 		}
 	}
 
-	accessAdapter := &identityAccessAdapter{}
-	_, err := accessAdapter.ResolveRoles(ctx, []uuid.UUID{uid})
+	accessAdapter := &accountAccessAdapter{}
+	_, err := accessAdapter.GetUserAccess(ctx, uid)
+	assertInternal(t, "GetUserAccess", err)
+	_, err = accessAdapter.ResolveRoles(ctx, []uuid.UUID{uid})
 	assertInternal(t, "ResolveRoles", err)
 	_, err = accessAdapter.ListRolesByUserIDs(ctx, []uuid.UUID{uid})
 	assertInternal(t, "ListRolesByUserIDs", err)
@@ -83,42 +83,15 @@ func TestAdaptersRejectNilServices(t *testing.T) {
 	assertInternal(t, "ListUserIDsByRoleCode", err)
 	assertInternal(t, "ReplaceUserRoles", accessAdapter.ReplaceUserRoles(ctx, uid, []uuid.UUID{uid}))
 
-	sessionAdapter := &identitySessionAdapter{}
-	assertInternal(t, "RevokeAllUserSessions", sessionAdapter.RevokeAllUserSessions(ctx, uid))
-	_, err = sessionAdapter.IsSessionActive(ctx, uid, sid)
-	assertInternal(t, "IsSessionActive", err)
-	_, err = sessionAdapter.LockActiveSessionForShare(ctx, uid, sid)
-	assertInternal(t, "LockActiveSessionForShare", err)
-	_, err = sessionAdapter.RevokeOtherUserSessions(ctx, uid, sid)
-	assertInternal(t, "RevokeOtherUserSessions", err)
-
-	filesAdapter := &identityFilesAdapter{}
+	filesAdapter := &accountFilesAdapter{}
 	assertInternal(t, "ValidateAndLockAvatarFile", filesAdapter.ValidateAndLockAvatarFile(ctx, uid, uid))
 	_, err = filesAdapter.SignAvatarURL(ctx, uid)
-	assertInternal(t, "identityFilesAdapter.SignAvatarURL", err)
+	assertInternal(t, "SignAvatarURL", err)
+	assertInternal(t, "ScheduleAvatarDelete", filesAdapter.ScheduleAvatarDelete(ctx, uid))
 
-	setupAdapter := &setupIdentityAdapter{}
+	setupAdapter := &setupAccountAdapter{}
 	_, err = setupAdapter.CountUsers(ctx)
-	assertInternal(t, "setupIdentityAdapter.CountUsers", err)
+	assertInternal(t, "setupAccountAdapter.CountUsers", err)
 	_, err = setupAdapter.CreateInitialAdmin(ctx, setup.CreateAdminParams{})
-	assertInternal(t, "setupIdentityAdapter.CreateInitialAdmin", err)
-
-	authIDAdapter := &authIdentityAdapter{}
-	_, err = authIDAdapter.GetAuthCredentials(ctx, "admin")
-	assertInternal(t, "authIdentityAdapter.GetAuthCredentials", err)
-	_, err = authIDAdapter.GetByID(ctx, uid)
-	assertInternal(t, "authIdentityAdapter.GetByID", err)
-	assertInternal(t, "authIdentityAdapter.CompleteLogin", authIDAdapter.CompleteLogin(ctx, auth.CompleteLoginInput{UserID: uid}))
-
-	authAccAdapter := &authAccessAdapter{}
-	_, err = authAccAdapter.GetUserAccess(ctx, uid)
-	assertInternal(t, "authAccessAdapter.GetUserAccess", err)
-
-	actorAdapter := &filesActorAdapter{}
-	_, err = actorAdapter.ListUsernamesByIDs(ctx, []uuid.UUID{uid})
-	assertInternal(t, "filesActorAdapter.ListUsernamesByIDs", err)
-
-	avatarRefAdapter := &filesAvatarRefAdapter{}
-	_, err = avatarRefAdapter.IsAvatarFileInUse(ctx, uid)
-	assertInternal(t, "filesAvatarRefAdapter.IsAvatarFileInUse", err)
+	assertInternal(t, "setupAccountAdapter.CreateInitialAdmin", err)
 }

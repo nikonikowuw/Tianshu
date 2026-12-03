@@ -133,7 +133,6 @@
 | `FILES_EMPTY_FILE`          | 400  | 不允许上传空文件               |
 | `FILES_MISSING_FILE`        | 400  | 缺少上传文件字段               |
 | `FILES_INVALID_IMAGE`       | 400  | 头像图片损坏或像素尺寸超限     |
-| `FILES_IN_USE`              | 409  | 文件正被未删除用户头像引用     |
 | `FILES_INVALID_SIGNED_URL`  | 401  | 签名访问链接无效或已过期       |
 | `FILES_STORAGE_UNAVAILABLE` | 503  | 对应存储驱动当前未配置/不可用  |
 | `RATE_LIMITED`              | 429  | 限流                           |
@@ -267,7 +266,7 @@
 
 - 响应 `204`（无响应体）。软删除用户，同事务内清空 `user_roles` 并吊销全部活跃会话。
 - 约束：事务内校验操作者未软删除、处于 `active` 且当前会话有效（分别返回 `401` / `403 AUTH_ACCOUNT_DISABLED`）；禁止删除自身（`409 USERS_SELF_OPERATION_FORBIDDEN`）；禁止非超管删除超管（`403 USERS_SUPER_ADMIN_PROTECTED`）；禁止删除最后一名活跃超管（`409 USERS_LAST_SUPER_ADMIN`）。
-- `identity` 用户管理字段级校验键（通过 `422 VALIDATION_FAILED` 的 `errors[].message` 翻译返回）：`USERS_INVALID_USERNAME`、`USERS_INVALID_EMAIL`、`USERS_INVALID_DISPLAY_NAME`、`USERS_INVALID_STATUS`、`USERS_INVALID_PASSWORD`、`USERS_INVALID_ROLE`、`USERS_INVALID_PAGE`、`USERS_INVALID_PAGE_SIZE`、`USERS_QUERY_TOO_LONG`、`USERS_TOO_MANY_ROLE_FILTERS`。
+- `account` 用户管理字段级校验键（通过 `422 VALIDATION_FAILED` 的 `errors[].message` 翻译返回）：`USERS_INVALID_USERNAME`、`USERS_INVALID_EMAIL`、`USERS_INVALID_DISPLAY_NAME`、`USERS_INVALID_STATUS`、`USERS_INVALID_PASSWORD`、`USERS_INVALID_ROLE`、`USERS_INVALID_PAGE`、`USERS_INVALID_PAGE_SIZE`、`USERS_QUERY_TOO_LONG`、`USERS_TOO_MANY_ROLE_FILTERS`。
 - 审计动作：`POST /users` 写 `user.create`，`PATCH /users/:id` 写 `user.update`（含 `changedFields` 及状态/角色/重置密码变更详情），`DELETE /users/:id` 写 `user.delete`。
 
 ## 12. Menus 端点契约
@@ -286,23 +285,23 @@
 - `GET /api/v1/files/config`（已登录即可）：返回上传策略 `{ "maxFileSizeBytes", "maxAvatarSizeBytes", "allowedExtensions" }`，供前端文件选择器与大小提示使用；前端不得硬编码后端可配置的上限与类型。配置扩展 `storage.allowed_mime_types` 仅接受可映射安全扩展名的类型，忽略含危险/可执行扩展名或无法安全映射的类型。
 - `POST /api/v1/files`（`files:upload` + 限流 20 次/分钟/用户 + 操作者账号活跃且会话未吊销）：`multipart/form-data` 字段 `file`；执行有界读取（含 `MaxBytesError` 与 `multipart.ErrMessageTooLarge` 统一返 `413 FILES_TOO_LARGE`）、文件名清洗后内容嗅探 + 扩展名交叉校验（显式拒绝 `image/svg+xml` 与 HTML/JS）、SHA-256 计算、`pending`→`ready` 两阶段持久化与 `file.upload` 审计；返回 `201 FileDTO`。
 - `POST /api/v1/files/avatar`（已登录且账号活跃、会话未吊销 + 限流 20 次/分钟/用户）：`multipart/form-data` 字段 `file`；上限默认 2 MiB，仅允许安全位图格式并经纯 Go 缩放至 ≤512px 重编码为 PNG 剥离全部 EXIF 元数据，写 `file.upload_avatar` 审计；返回 `201 FileDTO`。
-- `GET /api/v1/files`（`files:read`）：查询 `status = 'ready'` 分页列表，支持 `page`、`pageSize`、`q`（文件名 `ILIKE`，合法 UTF-8 且不含 NUL、≤100 字符）、`category`（`image` / `document`）、`mimeType`（≤20 项，每项为合法 UTF-8、不含 NUL 且 ≤128 字符）、`driver`（`local` / `s3`）、`sort`（白名单 `created_at` / `original_name` / `size_bytes`）、`order`（`asc` / `desc`）；多值筛选兼容重复键与逗号分隔；默认排序 `created_at DESC, id DESC`；参数非法返回 `422 VALIDATION_FAILED`（字段级错误码含 `FILES_INVALID_PAGE`、`FILES_INVALID_PAGE_SIZE`、`FILES_QUERY_TOO_LONG`、`FILES_INVALID_CATEGORY`、`FILES_INVALID_DRIVER`、`FILES_TOO_MANY_MIME_FILTERS`、`VALIDATION_ONE_OF`、`VALIDATION_DEFAULT`）；返回 `200 Paginated<FileDTO>`。
-- `GET /api/v1/files/:id`（`files:read`）：返回 `200 FileDTO`，不存在返回 `404 FILES_NOT_FOUND`。
-- `GET /api/v1/files/:id/content`（`files:read`，可选 `?download=1` 或 `?download=true`）：按记录的 `storage_driver` 路由驱动流式输出；内置安全位图默认 `inline`（带下载参数为 `attachment`），非内置安全位图强制 `Content-Disposition: attachment`（`filename*` 按 RFC 8187 编码），始终附带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox` 与 `Cache-Control: private, no-store`。
-- `POST /api/v1/files/:id/signed-url`（`files:read`，可选 `{ "disposition": "inline" | "attachment" }`，非法值返 `422` `disposition: FILES_INVALID_DISPOSITION`）：签发短时 HMAC-SHA256 访问链接 `{ "url": "/api/v1/files/signed/<token>", "expiresAt": "..." }`（默认 5 分钟；非内置安全位图强制 `attachment`）。
-- `GET /api/v1/files/signed/:token`（公开验签路由，免 Bearer）：校验 HMAC 签名与过期时间后流式输出，使用与 `/content` 相同的安全响应头策略；无效或过期返回 `401 FILES_INVALID_SIGNED_URL`。
-- `DELETE /api/v1/files/:id`（`files:delete` + 操作者账号活跃且会话未吊销）：事务内校验无未删除用户头像引用（命中返回 `409 FILES_IN_USE`）后标为 `deleting` 并写 `file.delete` 审计；事务提交后删除存储对象再物理删行，存储失败由后台 Janitor 经宽限期后重试清理；返回 `204`。
+- `GET /api/v1/files`（`files:read`）：查询 `purpose = 'general' AND status = 'ready'` 分页列表，支持 `page`、`pageSize`、`q`（文件名 `ILIKE`，合法 UTF-8 且不含 NUL、≤100 字符）、`category`（`image` / `document`）、`mimeType`（≤20 项，每项为合法 UTF-8、不含 NUL 且 ≤128 字符）、`driver`（`local` / `s3`）、`sort`（白名单 `created_at` / `original_name` / `size_bytes`）、`order`（`asc` / `desc`）；多值筛选兼容重复键与逗号分隔；默认排序 `created_at DESC, id DESC`；参数非法返回 `422 VALIDATION_FAILED`（字段级错误码含 `FILES_INVALID_PAGE`、`FILES_INVALID_PAGE_SIZE`、`FILES_QUERY_TOO_LONG`、`FILES_INVALID_CATEGORY`、`FILES_INVALID_DRIVER`、`FILES_TOO_MANY_MIME_FILTERS`、`VALIDATION_ONE_OF`、`VALIDATION_DEFAULT`）；返回 `200 Paginated<FileDTO>`。
+- `GET /api/v1/files/:id`（`files:read`）：返回 `200 FileDTO`（仅 `purpose = 'general'`），不存在返回 `404 FILES_NOT_FOUND`。
+- `GET /api/v1/files/:id/content`（`files:read`，可选 `?download=1` 或 `?download=true`）：按记录的 `storage_driver` 路由驱动流式输出（仅 `purpose = 'general'`）；内置安全位图默认 `inline`（带下载参数为 `attachment`），非内置安全位图强制 `Content-Disposition: attachment`（`filename*` 按 RFC 8187 编码），始终附带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox` 与 `Cache-Control: private, no-store`。
+- `POST /api/v1/files/:id/signed-url`（`files:read`，可选 `{ "disposition": "inline" | "attachment" }`，非法值返 `422` `disposition: FILES_INVALID_DISPOSITION`）：签发短时 HMAC-SHA256 访问链接 `{ "url": "/api/v1/files/signed/<token>", "expiresAt": "..." }`（仅 `purpose = 'general'`，默认 5 分钟；非内置安全位图强制 `attachment`）。
+- `GET /api/v1/files/signed/:token`（公开验签路由，免 Bearer）：校验 HMAC 签名与过期时间后流式输出（同时支持通用文件与头像签名链接），使用与 `/content` 相同的安全响应头策略；无效或过期返回 `401 FILES_INVALID_SIGNED_URL`。
+- `DELETE /api/v1/files/:id`（`files:delete` + 操作者账号活跃且会话未吊销）：仅针对 `purpose = 'general'`，事务内标为 `deleting` 并写 `file.delete` 审计（头像资产已与通用文件管理隔离，返回 `404 FILES_NOT_FOUND`）；事务提交后删除存储对象再物理删行，存储失败由后台 Janitor 经宽限期后重试清理；返回 `204`。
 
 `FileDTO` 字段：`id`、`originalName`、`mimeType`、`category`（`image` / `document`）、`sizeBytes`、`sha256`、`storageDriver`（`local` / `s3`）、`isImage`（与 `category === 'image'` 口径一致）、`uploader`（`{ id, username }` 或 `null`）、`createdAt` / `updatedAt`（RFC3339）。`SignedFileURLDTO` 字段：`url`、`expiresAt`（RFC3339）。`UploadPolicyDTO` 字段：`maxFileSizeBytes`、`maxAvatarSizeBytes`、`allowedExtensions`（含点号、升序、无重复）。
 
 ## 14. Profile & Sessions 端点契约
 
-以下端点挂载于 `/api/v1/profile`（资料/头像/改密归属 `identity` 模块，`/profile/sessions*` 活跃会话管理归属 `auth` 模块），仅要求已登录（Bearer JWT），不要求额外管理员权限码；同时 `POST /api/v1/auth/login` 与 `GET /api/v1/auth/me` 中的 `user` 对象新增兼容字段 `avatarFileId`（UUID 或 `null`）与 `avatarUrl`（短时签名路径或 `null`）。
+以下端点挂载于 `/api/v1/profile`（统一归属 `account` 模块），仅要求已登录（Bearer JWT），不要求额外管理员权限码；同时 `POST /api/v1/auth/login` 与 `GET /api/v1/auth/me` 中的 `user` 对象包含 `avatarFileId`（UUID 或 `null`）与 `avatarUrl`（短时签名路径或 `null`）。
 
 `GET /api/v1/auth/me` 除 Bearer JWT 验签外，还要求令牌 `sid` 对应的会话仍处于未吊销且未过期状态；会话失效返回 `401 AUTH_UNAUTHORIZED`，用于前端“被踢下线后不再恢复登录态”。
 
 - `GET /api/v1/profile`：返回 `200 ProfileDTO`（`id`, `username`, `email`, `displayName`, `avatarFileId`, `avatarUrl`, `status`, `lastLoginAt`, `roles`（系统角色名按 `Accept-Language` 翻译）, `createdAt`, `updatedAt`）。
-- `PATCH /api/v1/profile`：请求 `{ displayName?, email?, avatarFileId? }`（均可选；`avatarFileId` 区分缺省不改、`null`/空串清空、UUID 绑定）；绑定头像在事务内对 `files` 行加 `FOR SHARE` 锁并校验 `status='ready'`、安全图片 MIME、归属当前用户且位于 `avatars/` 前缀下（失败返 `422` `avatarFileId: PROFILE_INVALID_AVATAR`）；邮箱唯一冲突返 `409 USERS_EMAIL_CONFLICT`；写 `profile.update` 审计；返回 `200 ProfileDTO`。
+- `PATCH /api/v1/profile`：请求 `{ displayName?, email?, avatarFileId? }`（均可选；`avatarFileId` 区分缺省不改、`null`/空串清空、UUID 绑定）；绑定头像在事务内对 `files` 行加 `FOR SHARE` 锁并校验 `purpose='avatar'`、`status='ready'`、安全图片 MIME、归属当前用户且位于 `avatars/` 前缀下（失败返 `422` `avatarFileId: PROFILE_INVALID_AVATAR`）；更换或清空头像时在同事务内将旧头像标记为 `deleting` 交由 Janitor 异步回收；邮箱唯一冲突返 `409 USERS_EMAIL_CONFLICT`；写 `profile.update` 审计；返回 `200 ProfileDTO`。
 - `PUT /api/v1/profile/password`（限流 5 次/分钟/用户，超限 `429 RATE_LIMITED` + `Retry-After`）：请求 `{ currentPassword, newPassword, revokeOtherSessions? }`（`revokeOtherSessions` 默认 `true`）；旧密码错误写失败审计并返 `400 PROFILE_INVALID_CURRENT_PASSWORD`；新旧相同返 `422` `newPassword: PROFILE_PASSWORD_UNCHANGED`；成功后更新 Argon2id 哈希、按开关吊销除当前会话外的活跃会话并写 `profile.change_password` 审计，返回 `200 { "revokedSessions": N }`。
 - `GET /api/v1/profile/sessions`：返回当前用户全部未吊销且未过期的活跃会话 `{ "items": [{ "id", "ipAddress", "userAgent", "isCurrent", "lastUsedAt", "createdAt", "expiresAt" }] }`（当前会话置顶，绝不返回令牌哈希）。
 - `DELETE /api/v1/profile/sessions/:id`：吊销指定活跃会话（仅限本人）；目标为当前会话返 `409 PROFILE_CURRENT_SESSION_REVOKE_FORBIDDEN`；不存在/已失效/非本人返 `404 PROFILE_SESSION_NOT_FOUND`；写 `profile.session_revoke` 审计；返回 `204`。
@@ -315,7 +314,7 @@
   - `generatedAt`（RFC3339 UTC）、`rangeDays`（`7` / `14` / `30`）；
   - `users`：`{ total, active, disabled, newLast7Days }`（均排除软删除用户）；
   - `roles`：`{ total, system, custom }`；
-  - `files`：`{ total, totalSizeBytes, images, documents }`（仅统计 `status = 'ready'`，按 `image/%` 区分图片与文档）；
+  - `files`：`{ total, totalSizeBytes, images, documents }`（仅统计 `purpose = 'general'` 且 `status = 'ready'` 的通用文件，按 `image/%` 区分图片与文档，排除头像资产）；
   - `sessions`：`{ active }`（未吊销、未过期且所属用户未删除且为 `active`）；
   - `audit`：`{ totalInRange, loginsInRange, failuresInRange }`；
   - `activityTrend`：按 UTC 日期升序连续补零的 `rangeDays` 项 `[{ date, logins, operations, failures }]`（`logins` 为成功登录、`operations` 为非登录成功操作、`failures` 为失败事件，三者互斥无重复计数）；

@@ -121,16 +121,17 @@ func TestDashboardSummaryPostgresAggregation(t *testing.T) {
 		VALUES ($1, 'super_admin', 'Super Admin', true), ($2, 'editor', 'Editor', false), ($3, 'viewer', 'Viewer', false)
 	`, uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()))
 
-	// Insert files: 2 ready (1 image 4096B, 1 document 8192B), plus pending/failed/deleting (must be excluded).
+	// Insert files: 2 ready general (1 image 4096B, 1 document 8192B), plus 1 ready avatar and pending/failed/deleting (all must be excluded).
 	mustExec(t, pool, `
-		INSERT INTO files (id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status)
+		INSERT INTO files (id, uploader_id, purpose, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status)
 		VALUES
-			($1, $6, 'local', 'general/img.png', 'img.png', 'image/png', 4096, 'sha1', 'ready'),
-			($2, $6, 'local', 'general/doc.pdf', 'doc.pdf', 'application/pdf', 8192, 'sha2', 'ready'),
-			($3, $6, 'local', 'general/p.png', 'p.png', 'image/png', 99999, 'sha3', 'pending'),
-			($4, $6, 'local', 'general/f.png', 'f.png', 'image/png', 99999, 'sha4', 'failed'),
-			($5, $6, 'local', 'general/d.png', 'd.png', 'image/png', 99999, 'sha5', 'deleting')
-	`, uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), activeUser1)
+			($1, $7, 'general', 'local', 'general/img.png', 'img.png', 'image/png', 4096, 'sha1', 'ready'),
+			($2, $7, 'general', 'local', 'general/doc.pdf', 'doc.pdf', 'application/pdf', 8192, 'sha2', 'ready'),
+			($3, $7, 'avatar',  'local', 'avatars/me.png',  'me.png',  'image/png', 2048, 'sha6', 'ready'),
+			($4, $7, 'general', 'local', 'general/p.png',   'p.png',   'image/png', 99999, 'sha3', 'pending'),
+			($5, $7, 'general', 'local', 'general/f.png',   'f.png',   'image/png', 99999, 'sha4', 'failed'),
+			($6, $7, 'general', 'local', 'general/d.png',   'd.png',   'image/png', 99999, 'sha5', 'deleting')
+	`, uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), activeUser1)
 
 	// Insert sessions: 1 valid active session, 1 revoked, 1 expired, 1 belonging to disabled user,
 	// and 1 belonging to soft-deleted active user (all 4 invalid/non-active sessions must be excluded).

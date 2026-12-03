@@ -2,6 +2,8 @@
 INSERT INTO files (
     id,
     uploader_id,
+    uploader_username,
+    purpose,
     storage_driver,
     object_key,
     original_name,
@@ -12,8 +14,8 @@ INSERT INTO files (
     created_at,
     updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', now(), now())
-RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', now(), now())
+RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username;
 
 -- name: MarkFileReady :one
 UPDATE files
@@ -21,7 +23,7 @@ SET status = 'ready',
     updated_at = now()
 WHERE id = $1
   AND status = 'pending'
-RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at;
+RETURNING id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username;
 
 -- name: MarkFileStatus :exec
 UPDATE files
@@ -29,20 +31,43 @@ SET status = $2,
     updated_at = now()
 WHERE id = $1;
 
+-- name: MarkAvatarDeleting :execrows
+UPDATE files
+SET status = 'deleting',
+    updated_at = now()
+WHERE id = $1
+  AND purpose = 'avatar'
+  AND status = 'ready';
+
 -- name: GetReadyFileByID :one
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE id = $1
   AND status = 'ready';
 
--- name: GetFileByIDForUpdate :one
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+-- name: GetReadyGeneralFileByID :one
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE id = $1
+  AND purpose = 'general'
+  AND status = 'ready';
+
+-- name: GetReadyAvatarFileByID :one
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
+FROM files
+WHERE id = $1
+  AND purpose = 'avatar'
+  AND status = 'ready';
+
+-- name: GetGeneralFileByIDForUpdate :one
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
+FROM files
+WHERE id = $1
+  AND purpose = 'general'
 FOR UPDATE;
 
 -- name: GetFileByIDForShare :one
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE id = $1
 FOR SHARE;
@@ -69,7 +94,8 @@ WHERE id = $1
 -- name: CountReadyFiles :one
 SELECT count(*)::bigint
 FROM files
-WHERE status = 'ready'
+WHERE purpose = 'general'
+  AND status = 'ready'
   AND (@q::text = '' OR original_name ILIKE '%' || @q::text || '%' ESCAPE '\')
   AND (cardinality(@mime_types::text[]) = 0 OR mime_type = ANY(@mime_types::text[]))
   AND (cardinality(@drivers::text[]) = 0 OR storage_driver = ANY(@drivers::text[]))
@@ -80,9 +106,10 @@ WHERE status = 'ready'
   );
 
 -- name: ListReadyFiles :many
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
-WHERE status = 'ready'
+WHERE purpose = 'general'
+  AND status = 'ready'
   AND (@q::text = '' OR original_name ILIKE '%' || @q::text || '%' ESCAPE '\')
   AND (cardinality(@mime_types::text[]) = 0 OR mime_type = ANY(@mime_types::text[]))
   AND (cardinality(@drivers::text[]) = 0 OR storage_driver = ANY(@drivers::text[]))
@@ -104,7 +131,7 @@ ORDER BY
 LIMIT @page_limit OFFSET @page_offset;
 
 -- name: ListCleanupCandidates :many
-SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at
+SELECT id, uploader_id, storage_driver, object_key, original_name, mime_type, size_bytes, sha256, status, created_at, updated_at, purpose, uploader_username
 FROM files
 WHERE storage_driver = ANY(@drivers::text[])
   AND (
