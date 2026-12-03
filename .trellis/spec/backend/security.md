@@ -26,7 +26,7 @@
 - 32 字节 `crypto/rand`，base64url 编码；数据库只存 SHA-256 哈希，禁止存明文。
 - Cookie：`HttpOnly; Secure(生产); SameSite=Lax; Path=/api/v1/auth; Max-Age=7d`。
 - 有效期默认 7 天；每次刷新轮换：旧 token 作废，新 token 写入，`last_used_at` 更新。
-- **重放检测（独立历史表）**：采用独立表 `refresh_token_history`（归属 `auth` 模块，至少包含 `token_hash`、`session_id`、`replaced_at`、`expires_at`），轮换时将旧 token 哈希写入历史表而非覆盖丢失，以识别任意代际已作废 token 的重放。
+- **重放检测（独立历史表）**：采用独立表 `refresh_token_history`（归属 `account` 模块，至少包含 `token_hash`、`session_id`、`replaced_at`、`expires_at`），轮换时将旧 token 哈希写入历史表而非覆盖丢失，以识别任意代际已作废 token 的重放。
 - 检测到超出并发宽限期的已作废 token 重放：立即吊销整个 `session_id`（含关联历史记录），写安全审计事件，返回 `401 AUTH_REFRESH_REUSED`。
 - 并发刷新：同一 session 用行锁/`pg_advisory_xact_lock` 串行化；在 `replaced_at + 30~60s` 幂等宽限期内识别多标签页并发，避免互相误杀。
 - 登出：吊销当前 session 并清 Cookie；清 Cookie 的 Path/属性必须与设置时一致。
@@ -91,13 +91,13 @@
 - 响应头 `X-Content-Type-Options: nosniff`；不要对用户上传内容执行脚本。
 - 文件内容访问优先短时签名 URL；若走 Bearer `/content`，前端用 fetch+Blob，禁止把 Token 拼进 URL。签名 URL 的 token 属于 bearer 凭证，访问/Recovery 日志只记录路由模板（如 `/api/v1/files/signed/:token`），不得记录完整路径；生产建议通过 `storage.signed_url_secret` 使用独立密钥，留空时回落 `auth.jwt_secret`。
 - 上传采用 pending/ready 状态或补偿清理，避免存储成功、DB 失败留下孤儿对象；删除时同样处理双写失败。
-- 被头像引用的文件不能硬删；先置空 `avatar_file_id` 或拒绝删除。
+- 头像资产按 `purpose = 'avatar'` 与通用文件管理隔离（`GET/DELETE /api/v1/files*` 仅作用于 `purpose = 'general'`，对头像返回 `404 FILES_NOT_FOUND`）；更换/清空头像或软删除用户时，由 `account` 同事务调用 `files.ScheduleAvatarDelete` 将旧头像标为 `deleting` 交由 Janitor 异步回收。
 - 病毒扫描、图片压缩是可选增强，不作为 MVP 阻塞项。
 
 ## 8. 审计与日志
 
 - 审计记录登录成功/失败、登出、Setup、用户/角色写操作、改密、文件上传/删除等关键事件。
-- **`auth` 模块审计动作清单**（已发布，供审计检索/告警下游消费）：`auth.login`（成功与失败，失败 `status=failure` 且 `metadata.reason` 取值 `invalid_credentials`/`account_disabled`/`rate_limited`）、`auth.logout`（成功）、`auth.refresh`（仅在账号被禁用的刷新失败时写入，`metadata.reason=account_disabled`）、`auth.refresh_replay`（检测到超出宽限期的令牌重放并吊销会话时写入）、`profile.session_revoke`（主动下线指定非当前会话）、`profile.sessions_revoke_others`（批量下线其余活跃会话）。新增或改名须同轮次更新本清单。
+- **`account` 模块认证/会话审计动作清单**（已发布，`auth.*`/`profile.*` 动作名称保持不变，供审计检索/告警下游消费）：`auth.login`（成功与失败，失败 `status=failure` 且 `metadata.reason` 取值 `invalid_credentials`/`account_disabled`/`rate_limited`）、`auth.logout`（成功）、`auth.refresh`（仅在账号被禁用的刷新失败时写入，`metadata.reason=account_disabled`）、`auth.refresh_replay`（检测到超出宽限期的令牌重放并吊销会话时写入）、`profile.session_revoke`（主动下线指定非当前会话）、`profile.sessions_revoke_others`（批量下线其余活跃会话）。新增或改名须同轮次更新本清单。
 - 字段至少：`actor_id`、`actor_username`、`action`、`resource`、`resource_id`、`status`、`ip_address`、`user_agent`、`request_id`、`metadata`。
 - `actor_id` 不要用 `ON DELETE CASCADE`；用 `SET NULL` 或干脆不加 FK，保留 `actor_username` 快照。
 - 审计日志只读；不提供修改/删除 API。

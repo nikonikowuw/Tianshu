@@ -449,8 +449,8 @@ describe('files feature', () => {
     deleteMock.mockRejectedValueOnce(
       new ApiError({
         status: 409,
-        code: 'FILES_IN_USE',
-        message: 'File is currently referenced as a user avatar',
+        code: 'RESOURCE_CONFLICT',
+        message: 'Resource state conflict',
       })
     )
     const onOpenChange = vi.fn()

@@ -15,11 +15,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"tianshu/internal/modules/access"
+	"tianshu/internal/modules/account"
 	"tianshu/internal/modules/audit"
-	"tianshu/internal/modules/auth"
 	"tianshu/internal/modules/dashboard"
 	"tianshu/internal/modules/files"
-	"tianshu/internal/modules/identity"
 	"tianshu/internal/modules/setup"
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
@@ -49,14 +48,13 @@ type App struct {
 	storage          *storage.Registry
 	access           *access.Service
 	accessHandler    *access.Handler
-	identity         *identity.Service
-	identityHandler  *identity.Handler
 	audit            *audit.Service
 	auditHandler     *audit.Handler
 	files            *files.Service
 	filesHandler     *files.Handler
-	auth             *auth.Service
-	authHandler      *auth.Handler
+	account          *account.Service
+	accountHandler   *account.Handler
+	activeCaller     account.ActiveCallerChecker
 	dashboardHandler *dashboard.Handler
 	setupHandler     *setup.Handler
 	engine           *gin.Engine
@@ -183,14 +181,11 @@ func initI18nBundle() (*i18n.Bundle, error) {
 	if err := bundle.RegisterFS("access", access.LocalesFS, "locales"); err != nil {
 		return nil, fmt.Errorf("register access locales: %w", err)
 	}
-	if err := bundle.RegisterFS("identity", identity.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register identity locales: %w", err)
+	if err := bundle.RegisterFS("account", account.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register account locales: %w", err)
 	}
 	if err := bundle.RegisterFS("setup", setup.LocalesFS, "locales"); err != nil {
 		return nil, fmt.Errorf("register setup locales: %w", err)
-	}
-	if err := bundle.RegisterFS("auth", auth.LocalesFS, "locales"); err != nil {
-		return nil, fmt.Errorf("register auth locales: %w", err)
 	}
 	if err := bundle.RegisterFS("audit", audit.LocalesFS, "locales"); err != nil {
 		return nil, fmt.Errorf("register audit locales: %w", err)
@@ -208,8 +203,10 @@ func initI18nBundle() (*i18n.Bundle, error) {
 }
 
 func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
+	// Layer 0 (cross-cutting audit sink — zero business module dependencies):
 	auditSvc := audit.NewService(a.db)
 
+	// Layer 1 (foundation domains — depend strictly downward on Layer 0):
 	accessSvc := access.NewService(a.db, access.ServiceDeps{
 		Tx:    a.tx,
 		Cache: a.caches.data,
@@ -223,24 +220,37 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		}
 	}
 
-	// Store-only capabilities with no identity dependency are built first so the runtime
-	// object graph stays acyclic: every adapter receives a non-nil dependency at construction
-	// and is never backfilled (guarded by TestAppNoAdapterBackfill).
-	sessionRegistry := auth.NewSessionRegistry(a.db)
-	filesCfg := a.filesServiceConfig()
-	avatarGateway := files.NewAvatarGateway(a.db, filesCfg)
+	filesSvc := files.NewService(
+		a.db,
+		a.storage,
+		a.filesServiceConfig(),
+		files.ServiceDeps{
+			Tx:    a.tx,
+			Audit: auditSvc,
+			Log:   a.log,
+		},
+	)
 
-	identitySvc := identity.NewService(a.db, a.hasher, identity.ServiceDeps{
-		Tx:       a.tx,
-		Roles:    &identityAccessAdapter{svc: accessSvc},
-		Sessions: &identitySessionAdapter{svc: sessionRegistry},
-		Files:    &identityFilesAdapter{svc: avatarGateway},
-		Audit:    auditSvc,
-		Log:      a.log,
-	})
+	// Layer 2 (core account domain — depends strictly downward on Layer 1):
+	accountSvc := account.NewService(
+		a.cfg.Auth,
+		a.db,
+		account.ServiceDeps{
+			Access:     &accountAccessAdapter{svc: accessSvc},
+			Files:      &accountFilesAdapter{svc: filesSvc},
+			Hasher:     a.hasher,
+			JWT:        a.jwt,
+			Tx:         a.tx,
+			Cache:      a.caches.throttle,
+			ProbeCache: a.caches.probes,
+			Audit:      auditSvc,
+			Log:        a.log,
+		},
+	)
 
+	// Layer 3 (orchestration & read aggregation — depends strictly downward on Layer 1 & Layer 2):
 	setupSvc := setup.NewService(setup.ServiceDeps{
-		Identity: &setupIdentityAdapter{svc: identitySvc},
+		Identity: &setupAccountAdapter{svc: accountSvc},
 		Roles:    accessSvc,
 		Tx:       a.tx,
 		Audit:    auditSvc,
@@ -252,51 +262,24 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		}
 	}
 
-	filesSvc := files.NewService(
-		a.db,
-		a.storage,
-		filesCfg,
-		files.ServiceDeps{
-			Tx:        a.tx,
-			Actors:    &filesActorAdapter{svc: identitySvc},
-			AvatarRef: &filesAvatarRefAdapter{svc: identitySvc},
-			Avatars:   avatarGateway,
-			Audit:     auditSvc,
-			Log:       a.log,
-		},
-	)
-
-	authSvc := auth.NewService(
-		a.cfg.Auth,
-		a.db,
-		auth.ServiceDeps{
-			Identity:     &authIdentityAdapter{svc: identitySvc},
-			Access:       &authAccessAdapter{svc: accessSvc},
-			Sessions:     sessionRegistry,
-			Hasher:       a.hasher,
-			JWT:          a.jwt,
-			Tx:           a.tx,
-			Cache:        a.caches.throttle,
-			ProbeCache:   a.caches.probes,
-			Audit:        auditSvc,
-			AvatarSigner: avatarGateway,
-			Log:          a.log,
-		},
-	)
+	dashboardSvc := dashboard.NewService(a.db, dashboard.ServiceDeps{Tx: a.tx})
 
 	var authAllowedOrigins []string
 	if a.cfg.CORS.Enabled {
 		authAllowedOrigins = a.cfg.CORS.AllowedOrigins
 	}
 
-	dashboardSvc := dashboard.NewService(a.db, dashboard.ServiceDeps{Tx: a.tx})
-
 	a.audit = auditSvc
 	a.auditHandler = audit.NewHandler(auditSvc)
 	a.access = accessSvc
 	a.accessHandler = access.NewHandler(accessSvc, a.i18n)
-	a.identity = identitySvc
-	a.identityHandler = identity.NewHandler(identitySvc, a.i18n, identity.HandlerOptions{
+	a.files = filesSvc
+	a.filesHandler = files.NewHandler(filesSvc, files.HandlerOptions{RateLimiter: a.rateLimiter})
+	a.account = accountSvc
+	a.activeCaller = accountSvc
+	a.accountHandler = account.NewHandler(accountSvc, a.i18n, account.HandlerOptions{
+		AllowedOrigins:          authAllowedOrigins,
+		CookiePath:              apiV1Prefix + "/auth",
 		PasswordChangeRateLimit: a.cfg.Server.PasswordChangeRateLimit,
 		RateLimiter:             a.rateLimiter,
 	})
@@ -304,18 +287,11 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		InitRateLimit: a.cfg.Server.SetupRateLimit,
 		RateLimiter:   a.rateLimiter,
 	})
-	a.files = filesSvc
-	a.filesHandler = files.NewHandler(filesSvc, files.HandlerOptions{RateLimiter: a.rateLimiter})
-	a.auth = authSvc
-	a.authHandler = auth.NewHandler(authSvc, authAllowedOrigins, apiV1Prefix+"/auth", auth.HandlerOptions{
-		RateLimiter: a.rateLimiter,
-	})
 	a.dashboardHandler = dashboard.NewHandler(dashboardSvc)
 	return nil
 }
 
-// filesServiceConfig assembles files.ServiceConfig once so files.Service and files.AvatarGateway
-// always sign URLs with identical secret, TTL, and path prefix.
+// filesServiceConfig assembles files.ServiceConfig with URL signing parameters and upload limits.
 func (a *App) filesServiceConfig() files.ServiceConfig {
 	signedURLSecret := strings.TrimSpace(a.cfg.Storage.SignedURLSecret)
 	if signedURLSecret == "" {
@@ -352,7 +328,7 @@ func (a *App) Run(ctx context.Context) error {
 			a.runFileOrphanJanitor(janitorCtx)
 		}()
 	}
-	if a.auth != nil && a.cfg.Auth.SessionRetentionDays > 0 {
+	if a.account != nil && a.cfg.Auth.SessionRetentionDays > 0 {
 		janitorWG.Add(1)
 		go func() {
 			defer janitorWG.Done()
@@ -515,7 +491,7 @@ func (a *App) runSessionCleanupJanitor(ctx context.Context) {
 		cleanCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 
-		deleted, err := a.auth.PurgeExpiredSessions(cleanCtx, retention)
+		deleted, err := a.account.PurgeExpiredSessions(cleanCtx, retention)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			a.log.Warn("session cleanup failed", "error", err)
 		} else if deleted > 0 {

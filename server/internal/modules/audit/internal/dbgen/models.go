@@ -25,17 +25,19 @@ type AuditLog struct {
 }
 
 type File struct {
-	ID            uuid.UUID
-	UploaderID    uuid.NullUUID
-	StorageDriver string
-	ObjectKey     string
-	OriginalName  string
-	MimeType      string
-	SizeBytes     int64
-	Sha256        string
-	Status        string
-	CreatedAt     pgtype.Timestamptz
-	UpdatedAt     pgtype.Timestamptz
+	ID               uuid.UUID
+	UploaderID       uuid.NullUUID
+	StorageDriver    string
+	ObjectKey        string
+	OriginalName     string
+	MimeType         string
+	SizeBytes        int64
+	Sha256           string
+	Status           string
+	CreatedAt        pgtype.Timestamptz
+	UpdatedAt        pgtype.Timestamptz
+	Purpose          string
+	UploaderUsername string
 }
 
 type Menu struct {

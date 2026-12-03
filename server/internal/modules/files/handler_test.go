@@ -28,7 +28,6 @@ func newTestFilesEngine(
 	t *testing.T,
 	perms map[string]bool,
 	maxFileBytes int64,
-	avatarRefs fakeAvatarRefs,
 	activeCallerErr ...*error,
 ) (*gin.Engine, *Service, uuid.UUID) {
 	t.Helper()
@@ -65,9 +64,7 @@ func newTestFilesEngine(
 	sessionID := uuid.Must(uuid.NewV7())
 	st := newFakeFileStore()
 	deps := ServiceDeps{
-		Tx:        &fakeTxRunner{store: st},
-		Actors:    fakeActors{names: map[uuid.UUID]string{actorID: "tester"}},
-		AvatarRef: avatarRefs,
+		Tx: &fakeTxRunner{store: st},
 	}
 	svc := newServiceWithStore(st, reg, ServiceConfig{
 		MaxFileSizeBytes:   maxFileBytes,
@@ -155,12 +152,11 @@ func decodeJSON(t *testing.T, data []byte, dst any) {
 }
 
 func TestFilesHTTPContracts(t *testing.T) {
-	avatarRefs := fakeAvatarRefs{inUse: make(map[uuid.UUID]bool)}
 	engine, _, _ := newTestFilesEngine(t, map[string]bool{
 		"files:read":   true,
 		"files:upload": true,
 		"files:delete": true,
-	}, 1024, avatarRefs)
+	}, 1024)
 
 	// 401 when unauthenticated across protected endpoints.
 	for _, tc := range []struct {
@@ -595,19 +591,28 @@ func TestFilesHTTPContracts(t *testing.T) {
 		t.Fatalf("parsed Content-Disposition = (%q, %+v), want attachment / %q", mediaType, params, specialPDFName)
 	}
 
-	// 409 FILES_IN_USE when avatar references file.
-	avatarRefs.inUse[uuid.MustParse(created.ID)] = true
-	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+created.ID, nil)
-	delReq.Header.Set("Authorization", "Bearer test-token")
+	// Avatar uploads stay isolated from general file GET/DELETE endpoints.
+	avatarReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "avatar.png", makePNGBytes(t, 16, 16))
 	rec = httptest.NewRecorder()
-	engine.ServeHTTP(rec, delReq)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("delete in-use status = %d, want 409", rec.Code)
+	engine.ServeHTTP(rec, avatarReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload avatar status=%d body=%s, want 201", rec.Code, rec.Body.String())
+	}
+	var createdAvatar struct {
+		ID string `json:"id"`
+	}
+	decodeJSON(t, rec.Body.Bytes(), &createdAvatar)
+
+	delAvatarReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+createdAvatar.ID, nil)
+	delAvatarReq.Header.Set("Authorization", "Bearer test-token")
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, delAvatarReq)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("delete avatar via general endpoint status = %d, want 404", rec.Code)
 	}
 
-	// 204 No Content once unreferenced, and previously issued signed URL immediately returns 404.
-	delete(avatarRefs.inUse, uuid.MustParse(created.ID))
-	delReq = httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+created.ID, nil)
+	// 204 No Content on general file delete, and previously issued signed URL immediately returns 404.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files/"+created.ID, nil)
 	delReq.Header.Set("Authorization", "Bearer test-token")
 	rec = httptest.NewRecorder()
 	engine.ServeHTTP(rec, delReq)
@@ -649,7 +654,7 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 		"files:read":   true,
 		"files:upload": false,
 		"files:delete": false,
-	}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, &callerErr)
+	}, 1<<20, &callerErr)
 
 	upReq := makeMultipartFileRequest(t, "/api/v1/files", "file", "a.txt", []byte("hello"))
 	rec := httptest.NewRecorder()
@@ -669,7 +674,7 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 	// User without files:read gets 403 across all files:read-protected endpoints.
 	noReadEngine, _, _ := newTestFilesEngine(t, map[string]bool{
 		"files:read": false,
-	}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}})
+	}, 1<<20)
 	noReadID := uuid.Must(uuid.NewV7()).String()
 	for _, tc := range []struct {
 		method string
@@ -693,7 +698,7 @@ func TestFilesPermissionsAvatarErrorsAndUploadRateLimit(t *testing.T) {
 	writeErrEngine, _, _ := newTestFilesEngine(t, map[string]bool{
 		"files:upload": true,
 		"files:delete": true,
-	}, 1<<20, fakeAvatarRefs{inUse: map[uuid.UUID]bool{}}, &callerErr)
+	}, 1<<20, &callerErr)
 	corruptReq := makeMultipartFileRequest(t, "/api/v1/files/avatar", "file", "bad.png", makePNGBytes(t, 16, 16)[:20])
 	rec = httptest.NewRecorder()
 	writeErrEngine.ServeHTTP(rec, corruptReq)

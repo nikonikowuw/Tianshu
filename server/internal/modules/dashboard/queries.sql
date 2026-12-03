@@ -21,7 +21,8 @@ SELECT
     count(*) FILTER (WHERE mime_type LIKE 'image/%')::bigint AS image_files,
     count(*) FILTER (WHERE mime_type NOT LIKE 'image/%')::bigint AS document_files
 FROM files
-WHERE status = 'ready';
+WHERE purpose = 'general'
+  AND status = 'ready';
 
 -- name: CountActiveSessions :one
 SELECT count(*)::bigint

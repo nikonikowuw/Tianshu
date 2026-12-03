@@ -10,7 +10,6 @@ const (
 	ErrCodeTypeNotAllowed     = "FILES_TYPE_NOT_ALLOWED"
 	ErrCodeTooLarge           = "FILES_TOO_LARGE"
 	ErrCodeEmptyFile          = "FILES_EMPTY_FILE"
-	ErrCodeInUse              = "FILES_IN_USE"
 	ErrCodeInvalidImage       = "FILES_INVALID_IMAGE"
 	ErrCodeInvalidSignedURL   = "FILES_INVALID_SIGNED_URL"
 	ErrCodeStorageUnavailable = "FILES_STORAGE_UNAVAILABLE"
@@ -38,10 +37,6 @@ func errFileTooLarge() *apperr.Error {
 
 func errEmptyFile() *apperr.Error {
 	return apperr.BadRequest(ErrCodeEmptyFile, nil)
-}
-
-func errFileInUse() *apperr.Error {
-	return apperr.Conflict(ErrCodeInUse)
 }
 
 func errInvalidImage(cause error) *apperr.Error {

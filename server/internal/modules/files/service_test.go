@@ -76,6 +76,15 @@ func (f *fakeFileStore) InsertPendingFile(_ context.Context, rec File) (File, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.now().UTC()
+	if rec.Purpose == "" {
+		rec.Purpose = PurposeGeneral
+	}
+	if rec.UploaderID != nil && *rec.UploaderID != uuid.Nil {
+		rec.Uploader = &UploaderRef{
+			ID:       *rec.UploaderID,
+			Username: rec.UploaderUsername,
+		}
+	}
 	rec.Status = StatusPending
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
@@ -112,6 +121,19 @@ func (f *fakeFileStore) MarkFileStatus(_ context.Context, id uuid.UUID, status s
 	return nil
 }
 
+func (f *fakeFileStore) MarkAvatarDeleting(_ context.Context, id uuid.UUID) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.rows[id]
+	if !ok || rec.Purpose != PurposeAvatar || rec.Status != StatusReady {
+		return false, nil
+	}
+	rec.Status = StatusDeleting
+	rec.UpdatedAt = f.now().UTC()
+	f.rows[id] = rec
+	return true, nil
+}
+
 func (f *fakeFileStore) GetReadyFileByID(_ context.Context, id uuid.UUID) (File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,7 +144,44 @@ func (f *fakeFileStore) GetReadyFileByID(_ context.Context, id uuid.UUID) (File,
 	return rec, nil
 }
 
-func (f *fakeFileStore) GetFileByIDForUpdate(_ context.Context, id uuid.UUID) (File, error) {
+func effectivePurpose(purpose string) string {
+	if purpose == "" {
+		return PurposeGeneral
+	}
+	return purpose
+}
+
+func (f *fakeFileStore) GetReadyGeneralFileByID(_ context.Context, id uuid.UUID) (File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.rows[id]
+	if !ok || effectivePurpose(rec.Purpose) != PurposeGeneral || rec.Status != StatusReady {
+		return File{}, errRecordNotFound
+	}
+	return rec, nil
+}
+
+func (f *fakeFileStore) GetReadyAvatarFileByID(_ context.Context, id uuid.UUID) (File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.rows[id]
+	if !ok || effectivePurpose(rec.Purpose) != PurposeAvatar || rec.Status != StatusReady {
+		return File{}, errRecordNotFound
+	}
+	return rec, nil
+}
+
+func (f *fakeFileStore) GetGeneralFileByIDForUpdate(_ context.Context, id uuid.UUID) (File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.rows[id]
+	if !ok || effectivePurpose(rec.Purpose) != PurposeGeneral {
+		return File{}, errRecordNotFound
+	}
+	return rec, nil
+}
+
+func (f *fakeFileStore) GetFileByIDForShare(_ context.Context, id uuid.UUID) (File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec, ok := f.rows[id]
@@ -130,10 +189,6 @@ func (f *fakeFileStore) GetFileByIDForUpdate(_ context.Context, id uuid.UUID) (F
 		return File{}, errRecordNotFound
 	}
 	return rec, nil
-}
-
-func (f *fakeFileStore) GetFileByIDForShare(ctx context.Context, id uuid.UUID) (File, error) {
-	return f.GetFileByIDForUpdate(ctx, id)
 }
 
 func (f *fakeFileStore) ClaimExpiredPendingFile(_ context.Context, id uuid.UUID, pendingCutoff time.Time) (bool, error) {
@@ -179,7 +234,7 @@ func (f *fakeFileStore) filterReady(filter ListFilter) []File {
 	var out []File
 	needle := strings.ToLower(filter.Q)
 	for _, rec := range f.rows {
-		if rec.Status != StatusReady {
+		if effectivePurpose(rec.Purpose) != PurposeGeneral || rec.Status != StatusReady {
 			continue
 		}
 		if needle != "" && !strings.Contains(strings.ToLower(rec.OriginalName), needle) {
@@ -284,28 +339,6 @@ func (f *failingStorage) Delete(ctx context.Context, key string) error {
 	return f.Storage.Delete(ctx, key)
 }
 
-type fakeActors struct {
-	names map[uuid.UUID]string
-}
-
-func (a fakeActors) ListUsernamesByIDs(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
-	out := make(map[uuid.UUID]string, len(ids))
-	for _, id := range ids {
-		if name, ok := a.names[id]; ok {
-			out[id] = name
-		}
-	}
-	return out, nil
-}
-
-type fakeAvatarRefs struct {
-	inUse map[uuid.UUID]bool
-}
-
-func (r fakeAvatarRefs) IsAvatarFileInUse(_ context.Context, id uuid.UUID) (bool, error) {
-	return r.inUse[id], nil
-}
-
 type fakeAudit struct {
 	entries []auditlog.Entry
 	fail    error
@@ -319,7 +352,7 @@ func (a *fakeAudit) Record(_ context.Context, entry auditlog.Entry) error {
 	return nil
 }
 
-func TestServiceUploadListPreviewDeleteAndAvatarGuard(t *testing.T) {
+func TestServiceUploadListPreviewDeleteAndAvatarIsolation(t *testing.T) {
 	localStore, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewLocal: %v", err)
@@ -331,37 +364,49 @@ func TestServiceUploadListPreviewDeleteAndAvatarGuard(t *testing.T) {
 
 	st := newFakeFileStore()
 	uploaderID := uuid.Must(uuid.NewV7())
-	avatarRefs := fakeAvatarRefs{inUse: make(map[uuid.UUID]bool)}
 	aud := &fakeAudit{}
 
 	svc := newServiceWithStore(st, reg, ServiceConfig{
 		SignedURLSecret: "test-secret-key-at-least-32-bytes",
 		SignedURLTTL:    5 * time.Minute,
 	}, ServiceDeps{
-		Tx:        &fakeTxRunner{store: st, audit: aud},
-		Actors:    fakeActors{names: map[uuid.UUID]string{uploaderID: "alice"}},
-		AvatarRef: avatarRefs,
-		Audit:     aud,
+		Tx:    &fakeTxRunner{store: st, audit: aud},
+		Audit: aud,
 	})
 
 	ctx := context.Background()
 	pngData := makePNGBytes(t, 24, 24)
 	uploaded, err := svc.Upload(ctx, UploadInput{
-		Filename:   "banner.png",
-		Reader:     bytes.NewReader(pngData),
-		UploaderID: &uploaderID,
+		Filename:         "banner.png",
+		Reader:           bytes.NewReader(pngData),
+		UploaderID:       &uploaderID,
+		UploaderUsername: "alice",
 	})
 	if err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
-	if uploaded.Status != StatusReady || uploaded.MIMEType != mimePNG || uploaded.Uploader == nil || uploaded.Uploader.Username != "alice" {
+	if uploaded.Purpose != PurposeGeneral || uploaded.Status != StatusReady || uploaded.MIMEType != mimePNG || uploaded.Uploader == nil || uploaded.Uploader.Username != "alice" {
 		t.Fatalf("unexpected uploaded file: %+v", uploaded)
 	}
 	if len(aud.entries) != 1 || aud.entries[0].Action != auditActionUpload {
 		t.Fatalf("expected upload audit entry, got %+v", aud.entries)
 	}
 
-	// List hydrates uploader usernames and supports filtering (including case/whitespace normalization).
+	// Avatar assets are isolated from general file management endpoints (list/get/delete).
+	avatarRec, err := svc.UploadAvatar(ctx, UploadInput{
+		Filename:         "me.png",
+		Reader:           bytes.NewReader(makePNGBytes(t, 32, 32)),
+		UploaderID:       &uploaderID,
+		UploaderUsername: "alice",
+	})
+	if err != nil {
+		t.Fatalf("UploadAvatar() error = %v", err)
+	}
+	if avatarRec.Purpose != PurposeAvatar {
+		t.Fatalf("avatar purpose = %q, want %q", avatarRec.Purpose, PurposeAvatar)
+	}
+
+	// List returns persisted uploader snapshots, excludes avatar assets, and supports filtering.
 	res, err := svc.List(ctx, ListFilter{
 		Pagination: pagination.Normalize(1, 20),
 		Categories: []string{" IMAGE ", "image"},
@@ -369,11 +414,25 @@ func TestServiceUploadListPreviewDeleteAndAvatarGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
 	}
-	if res.Total != 1 || len(res.Items) != 1 || res.Items[0].Uploader == nil || res.Items[0].Uploader.Username != "alice" {
+	if res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != uploaded.ID || res.Items[0].Uploader == nil || res.Items[0].Uploader.Username != "alice" {
 		t.Fatalf("unexpected list result: %+v", res)
 	}
 
-	// Signed URL works for inline preview.
+	// General Get/OpenContent/CreateSignedURL/Delete must not expose or delete avatar assets.
+	if _, err := svc.Get(ctx, avatarRec.ID); err == nil {
+		t.Fatal("expected Get on avatar asset to return 404")
+	}
+	if _, err := svc.OpenContent(ctx, avatarRec.ID, false); err == nil {
+		t.Fatal("expected OpenContent on avatar asset to return 404")
+	}
+	if _, err := svc.CreateSignedURL(ctx, avatarRec.ID, DispositionInline); err == nil {
+		t.Fatal("expected CreateSignedURL on avatar asset to return 404")
+	}
+	if err := svc.Delete(ctx, DeleteInput{FileID: avatarRec.ID, ActorID: &uploaderID}); err == nil {
+		t.Fatal("expected Delete on avatar asset to return 404")
+	}
+
+	// Signed URL works for inline preview of general images.
 	signed, err := svc.CreateSignedURL(ctx, uploaded.ID, DispositionInline)
 	if err != nil {
 		t.Fatalf("CreateSignedURL() error = %v", err)
@@ -394,9 +453,10 @@ func TestServiceUploadListPreviewDeleteAndAvatarGuard(t *testing.T) {
 
 	// Document upload always forces attachment even if inline is requested.
 	pdfUploaded, err := svc.Upload(ctx, UploadInput{
-		Filename:   "manual.pdf",
-		Reader:     strings.NewReader("%PDF-1.4\n%%EOF\n"),
-		UploaderID: &uploaderID,
+		Filename:         "manual.pdf",
+		Reader:           strings.NewReader("%PDF-1.4\n%%EOF\n"),
+		UploaderID:       &uploaderID,
+		UploaderUsername: "alice",
 	})
 	if err != nil {
 		t.Fatalf("Upload pdf error = %v", err)
@@ -410,17 +470,8 @@ func TestServiceUploadListPreviewDeleteAndAvatarGuard(t *testing.T) {
 		t.Fatalf("pdf disposition = %q, want attachment", pdfStream.Disposition)
 	}
 
-	// File referenced as avatar cannot be deleted (409 FILES_IN_USE).
-	avatarRefs.inUse[uploaded.ID] = true
-	err = svc.Delete(ctx, DeleteInput{FileID: uploaded.ID, ActorID: &uploaderID})
-	appErr, ok := apperr.As(err)
-	if !ok || appErr.Code != ErrCodeInUse {
-		t.Fatalf("Delete avatar-in-use error = %v, want %s", err, ErrCodeInUse)
-	}
-
-	// Once avatar reference is cleared, deletion removes both object and DB row.
-	delete(avatarRefs.inUse, uploaded.ID)
-	if err := svc.Delete(ctx, DeleteInput{FileID: uploaded.ID, ActorID: &uploaderID}); err != nil {
+	// Deleting a general file removes both object and DB row.
+	if err := svc.Delete(ctx, DeleteInput{FileID: uploaded.ID, ActorID: &uploaderID, ActorUsername: "alice"}); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
 	if _, err := localStore.Stat(ctx, uploaded.ObjectKey); !errors.Is(err, storage.ErrNotFound) {
@@ -428,6 +479,14 @@ func TestServiceUploadListPreviewDeleteAndAvatarGuard(t *testing.T) {
 	}
 	if _, err := svc.Get(ctx, uploaded.ID); err == nil {
 		t.Fatal("expected deleted file to return not found")
+	}
+
+	// ScheduleAvatarDelete marks a superseded avatar as deleting for asynchronous janitor cleanup.
+	if err := svc.ScheduleAvatarDelete(ctx, avatarRec.ID); err != nil {
+		t.Fatalf("ScheduleAvatarDelete() error = %v", err)
+	}
+	if st.rows[avatarRec.ID].Status != StatusDeleting {
+		t.Fatalf("avatar status after ScheduleAvatarDelete = %q, want deleting", st.rows[avatarRec.ID].Status)
 	}
 }
 
@@ -1066,9 +1125,17 @@ func TestValidateAndLockAvatarFileAndSignURL(t *testing.T) {
 		SignedURLSecret:     "unit-test-secret-at-least-32-bytes",
 		SignedURLPathPrefix: "api/v2/files/signed",
 	}, ServiceDeps{})
-	customSigned, err := customPrefixSvc.CreateSignedURL(t.Context(), avatarRec.ID, DispositionInline)
+	customSigned, err := customPrefixSvc.CreateSignedURL(t.Context(), generalImg.ID, DispositionInline)
 	if err != nil || !strings.HasPrefix(customSigned.URL, "/api/v2/files/signed/") {
 		t.Fatalf("CreateSignedURL() with custom prefix = (%q, %v), want /api/v2/files/signed/ prefix", customSigned.URL, err)
+	}
+	customAvatarSigned, err := customPrefixSvc.SignAvatarURL(t.Context(), avatarRec.ID)
+	if err != nil || !strings.HasPrefix(customAvatarSigned, "/api/v2/files/signed/") {
+		t.Fatalf("SignAvatarURL() with custom prefix = (%q, %v), want /api/v2/files/signed/ prefix", customAvatarSigned, err)
+	}
+	// SignAvatarURL must reject general images.
+	if _, err := svc.SignAvatarURL(t.Context(), generalImg.ID); err == nil {
+		t.Fatal("expected SignAvatarURL on general image to fail")
 	}
 
 	// Foreign owner must be rejected with 404 (no existence leak).
@@ -1094,7 +1161,7 @@ func TestValidateAndLockAvatarFileAndSignURL(t *testing.T) {
 	}
 }
 
-func TestServiceAuditUsernameFallbackAndUploadAuditErrorWrapping(t *testing.T) {
+func TestServiceAuditUsernameResolutionAndUploadAuditErrorWrapping(t *testing.T) {
 	localStore, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewLocal: %v", err)
@@ -1111,9 +1178,8 @@ func TestServiceAuditUsernameFallbackAndUploadAuditErrorWrapping(t *testing.T) {
 		MaxFileSizeBytes: 1 << 20,
 		SignedURLSecret:  "unit-test-secret-at-least-32-bytes",
 	}, ServiceDeps{
-		Tx:     &fakeTxRunner{store: st, audit: aud},
-		Actors: fakeActors{names: map[uuid.UUID]string{userID: "db_fallback_user"}},
-		Audit:  aud,
+		Tx:    &fakeTxRunner{store: st, audit: aud},
+		Audit: aud,
 	})
 
 	// 1. Empty UploaderUsername resolves via authctx.IdentityFromContext when uname is present.
@@ -1132,32 +1198,19 @@ func TestServiceAuditUsernameFallbackAndUploadAuditErrorWrapping(t *testing.T) {
 	if len(aud.entries) != 1 || aud.entries[0].ActorUsername != "jwt_uname_user" {
 		t.Fatalf("audit entries after ctx upload = %+v, want ActorUsername=jwt_uname_user", aud.entries)
 	}
-
-	// 2. Empty UploaderUsername with legacy JWT (empty uname) falls back to Actors.ListUsernamesByIDs.
-	ctxLegacy := authctx.WithIdentity(t.Context(), authctx.Identity{
-		UserID:   userID,
-		Username: "",
-	})
-	if _, err := svc.Upload(ctxLegacy, UploadInput{
-		Filename:   "legacy.txt",
-		Reader:     strings.NewReader("legacy-jwt"),
-		UploaderID: &userID,
-	}); err != nil {
-		t.Fatalf("Upload(legacy fallback) error = %v", err)
-	}
-	if len(aud.entries) != 2 || aud.entries[1].ActorUsername != "db_fallback_user" {
-		t.Fatalf("audit entries after legacy upload = %+v, want ActorUsername=db_fallback_user", aud.entries)
+	if f1.Uploader == nil || f1.Uploader.Username != "jwt_uname_user" {
+		t.Fatalf("expected persisted uploader snapshot jwt_uname_user, got %+v", f1.Uploader)
 	}
 
-	// 3. Delete with empty ActorUsername also resolves via legacy DB fallback.
-	if err := svc.Delete(ctxLegacy, DeleteInput{FileID: f1.ID, ActorID: &userID}); err != nil {
-		t.Fatalf("Delete(legacy fallback) error = %v", err)
+	// 2. Delete with empty ActorUsername also resolves via authctx.IdentityFromContext.
+	if err := svc.Delete(ctxWithName, DeleteInput{FileID: f1.ID, ActorID: &userID}); err != nil {
+		t.Fatalf("Delete(ctx uname) error = %v", err)
 	}
-	if len(aud.entries) != 3 || aud.entries[2].ActorUsername != "db_fallback_user" {
-		t.Fatalf("audit entries after legacy delete = %+v, want ActorUsername=db_fallback_user", aud.entries)
+	if len(aud.entries) != 2 || aud.entries[1].ActorUsername != "jwt_uname_user" {
+		t.Fatalf("audit entries after ctx delete = %+v, want ActorUsername=jwt_uname_user", aud.entries)
 	}
 
-	// 4. Internal audit 422 failure during upload must be converted to 500 INTERNAL_ERROR (never leaked as 422).
+	// 3. Internal audit 422 failure during upload must be converted to 500 INTERNAL_ERROR (never leaked as 422).
 	aud.fail = apperr.Validation([]apperr.FieldError{{Field: "action", Message: apperr.FieldRequired}})
 	_, err = svc.Upload(ctxWithName, UploadInput{
 		Filename:   "audit-fail.txt",

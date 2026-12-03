@@ -12,7 +12,7 @@ import (
 	"tianshu/internal/shared/pagination"
 )
 
-// List returns a paginated slice of ready files with uploader projections hydrated in a single batch.
+// List returns a paginated slice of ready general files with persisted uploader snapshots.
 func (s *Service) List(ctx context.Context, filter ListFilter) (pagination.Result[File], error) {
 	normalized, err := normalizeListFilter(filter)
 	if err != nil {
@@ -32,27 +32,24 @@ func (s *Service) List(ctx context.Context, filter ListFilter) (pagination.Resul
 		return pagination.Result[File]{}, apperr.Internal(fmt.Errorf("list files: %w", err))
 	}
 
-	s.hydrateUploaders(ctx, items)
 	return pagination.NewResult(items, total, normalized.Pagination), nil
 }
 
-// Get returns metadata for a single ready file by ID.
+// Get returns metadata for a single ready general file by ID.
 func (s *Service) Get(ctx context.Context, id uuid.UUID) (File, error) {
-	rec, err := s.store.GetReadyFileByID(ctx, id)
+	rec, err := s.store.GetReadyGeneralFileByID(ctx, id)
 	if errors.Is(err, errRecordNotFound) {
 		return File{}, errFileNotFound()
 	}
 	if err != nil {
 		return File{}, apperr.Internal(fmt.Errorf("get file: %w", err))
 	}
-	items := []File{rec}
-	s.hydrateUploaders(ctx, items)
-	return items[0], nil
+	return rec, nil
 }
 
-// OpenContent opens the stored content stream for a ready file, routing by its persisted storage_driver.
+// OpenContent opens the stored content stream for a ready general file, routing by its persisted storage_driver.
 func (s *Service) OpenContent(ctx context.Context, id uuid.UUID, forceDownload bool) (ContentStream, error) {
-	rec, err := s.store.GetReadyFileByID(ctx, id)
+	rec, err := s.store.GetReadyGeneralFileByID(ctx, id)
 	if errors.Is(err, errRecordNotFound) {
 		return ContentStream{}, errFileNotFound()
 	}
@@ -67,7 +64,7 @@ func (s *Service) OpenContent(ctx context.Context, id uuid.UUID, forceDownload b
 	return s.openFileStream(ctx, rec, requested)
 }
 
-// CreateSignedURL mints a short-lived HMAC-signed URL path for safe browser previews and downloads.
+// CreateSignedURL mints a short-lived HMAC-signed URL path for safe browser previews and downloads of general files.
 func (s *Service) CreateSignedURL(ctx context.Context, id uuid.UUID, requestedDisposition string) (SignedURLResult, error) {
 	disp := strings.ToLower(strings.TrimSpace(requestedDisposition))
 	if disp != "" && disp != DispositionInline && disp != DispositionAttachment {
@@ -77,7 +74,7 @@ func (s *Service) CreateSignedURL(ctx context.Context, id uuid.UUID, requestedDi
 		}})
 	}
 
-	rec, err := s.store.GetReadyFileByID(ctx, id)
+	rec, err := s.store.GetReadyGeneralFileByID(ctx, id)
 	if errors.Is(err, errRecordNotFound) {
 		return SignedURLResult{}, errFileNotFound()
 	}
@@ -88,7 +85,7 @@ func (s *Service) CreateSignedURL(ctx context.Context, id uuid.UUID, requestedDi
 	return s.issuer.issue(rec, disp, s.now())
 }
 
-// OpenSignedContent verifies a short-lived signed token and streams the underlying file content.
+// OpenSignedContent verifies a short-lived signed token and streams the underlying file content (general or avatar).
 func (s *Service) OpenSignedContent(ctx context.Context, token string) (ContentStream, error) {
 	fileID, disposition, err := s.issuer.signer.Verify(token, s.now())
 	if err != nil {

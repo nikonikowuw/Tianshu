@@ -19,7 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"tianshu/internal/modules/access"
-	"tianshu/internal/modules/auth"
+	"tianshu/internal/modules/account"
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
 	"tianshu/internal/platform/httpserver"
@@ -206,7 +206,7 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 		}
 	}
 
-	// Verify all management write endpoints in files and access are wired through auth.RequireActiveCaller.
+	// Verify all management write endpoints in files and access are wired through account.RequireActiveCaller.
 	t.Run("all access and files write endpoints enforce wired RequireActiveCaller", func(t *testing.T) {
 		wired, wiredCache := buildWiredTestApp(t, nil)
 		freshEngine, err := httpserver.NewEngine(httpserver.Options{
@@ -218,10 +218,7 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 			t.Fatalf("NewEngine: %v", err)
 		}
 		wired.engine = freshEngine
-		wired.auth = auth.NewService(wired.cfg.Auth, nil, auth.ServiceDeps{
-			Identity: disabledCallerIdentityStub{},
-			JWT:      wired.jwt,
-		})
+		wired.activeCaller = disabledCallerStub{}
 		wired.registerRoutes()
 
 		callerID := uuid.New()
@@ -270,8 +267,8 @@ func TestAllAPIRoutesEnforceAuthAndPermissionAllowlist(t *testing.T) {
 				t.Fatalf("%s %s status = %d, want 403 from wired RequireActiveCaller (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
 			}
 			var errBody map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody["code"] != auth.ErrCodeAccountDisabled {
-				t.Fatalf("%s %s body = %s, want code %s", tc.method, tc.path, rec.Body.String(), auth.ErrCodeAccountDisabled)
+			if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody["code"] != account.ErrCodeAccountDisabled {
+				t.Fatalf("%s %s body = %s, want code %s", tc.method, tc.path, rec.Body.String(), account.ErrCodeAccountDisabled)
 			}
 		}
 	})
@@ -475,24 +472,12 @@ func TestInitStorageRollbackAndAppCloseReleasesStorage(t *testing.T) {
 	})
 }
 
-type disabledCallerIdentityStub struct{}
+type disabledCallerStub struct{}
 
-var _ auth.IdentityProvider = disabledCallerIdentityStub{}
+var _ account.ActiveCallerChecker = disabledCallerStub{}
 
-func (disabledCallerIdentityStub) GetAuthCredentials(context.Context, string) (auth.UserCredentials, error) {
-	return auth.UserCredentials{}, apperr.NotFound(apperr.CodeNotFound)
-}
-
-func (disabledCallerIdentityStub) GetByID(_ context.Context, userID uuid.UUID) (auth.User, error) {
-	return auth.User{
-		ID:       userID,
-		Username: "disabled-admin",
-		Status:   "disabled",
-	}, nil
-}
-
-func (disabledCallerIdentityStub) CompleteLogin(context.Context, auth.CompleteLoginInput) error {
-	return nil
+func (disabledCallerStub) EnsureActiveCaller(context.Context, uuid.UUID, uuid.UUID) error {
+	return apperr.Forbidden(account.ErrCodeAccountDisabled)
 }
 
 func TestRunPeriodicJanitor(t *testing.T) {

@@ -19,6 +19,12 @@ const (
 	StatusDeleting = "deleting"
 )
 
+// File usage scopes persisted in files.purpose.
+const (
+	PurposeGeneral = "general"
+	PurposeAvatar  = "avatar"
+)
+
 // File category filter values exposed by the list API.
 const (
 	CategoryImage    = "image"
@@ -49,18 +55,20 @@ type UploaderRef struct {
 
 // File is the domain model for a persisted file object and its metadata.
 type File struct {
-	ID            uuid.UUID
-	UploaderID    *uuid.UUID
-	Uploader      *UploaderRef
-	StorageDriver string
-	ObjectKey     string
-	OriginalName  string
-	MIMEType      string
-	SizeBytes     int64
-	SHA256        string
-	Status        string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	ID               uuid.UUID
+	UploaderID       *uuid.UUID
+	UploaderUsername string
+	Uploader         *UploaderRef
+	Purpose          string
+	StorageDriver    string
+	ObjectKey        string
+	OriginalName     string
+	MIMEType         string
+	SizeBytes        int64
+	SHA256           string
+	Status           string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // IsImage reports whether the file belongs to the image category (aligned with Category() and SQL image/% filters).

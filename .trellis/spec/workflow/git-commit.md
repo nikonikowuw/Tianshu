@@ -50,8 +50,7 @@
 | `server`                                            | Go 服务整体、启动/装配                  |
 | `web`                                               | 前端整体、页面/组件                     |
 | `api`                                               | HTTP 契约、路由、DTO                    |
-| `auth`                                              | 登录、JWT、Refresh Token、会话          |
-| `identity`                                          | 用户与个人中心（`users` / `profile`）   |
+| `account`                                           | 认证、会话、用户管理与个人中心（`auth` / `users` / `profile`） |
 | `access`                                            | 角色、权限、user_roles/role_permissions |
 | `users` / `roles` / `audit` / `files` / `dashboard` | 对应前端页面或业务域                    |
 | `setup`                                             | 首次初始化                              |

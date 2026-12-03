@@ -29,47 +29,6 @@ import (
 	"tianshu/migrations"
 )
 
-type pgTestActors struct {
-	pool *pgxpool.Pool
-}
-
-func (a pgTestActors) ListUsernamesByIDs(ctx context.Context, userIDs []uuid.UUID) (map[uuid.UUID]string, error) {
-	rows, err := database.Executor(ctx, a.pool).Query(
-		ctx,
-		`SELECT id, username FROM users WHERE id = ANY($1::uuid[])`,
-		userIDs,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make(map[uuid.UUID]string, len(userIDs))
-	for rows.Next() {
-		var id uuid.UUID
-		var name string
-		if err := rows.Scan(&id, &name); err != nil {
-			return nil, err
-		}
-		out[id] = name
-	}
-	return out, rows.Err()
-}
-
-type pgTestAvatarRef struct {
-	pool *pgxpool.Pool
-}
-
-func (r pgTestAvatarRef) IsAvatarFileInUse(ctx context.Context, fileID uuid.UUID) (bool, error) {
-	var inUse bool
-	err := database.Executor(ctx, r.pool).QueryRow(
-		ctx,
-		`SELECT EXISTS (SELECT 1 FROM users WHERE avatar_file_id = $1 AND deleted_at IS NULL)`,
-		fileID,
-	).Scan(&inUse)
-	return inUse, err
-}
-
 type pgTestAudit struct {
 	pool *pgxpool.Pool
 	mu   sync.Mutex
@@ -231,33 +190,34 @@ func TestFilesPostgresLifecycleFiltersRollbackConcurrencyAndOrphanCleanup(t *tes
 		SignedURLSecret: "integration-test-secret-at-least-32-bytes",
 		SignedURLTTL:    5 * time.Minute,
 	}, files.ServiceDeps{
-		Actors:    pgTestActors{pool: pool},
-		AvatarRef: pgTestAvatarRef{pool: pool},
-		Audit:     aud,
-		Log:       log,
+		Audit: aud,
+		Log:   log,
 	})
 
 	// 1) Upload files including ILIKE wildcard characters (%, _) and an image.
 	txtRec, err := fileSvc.Upload(ctx, files.UploadInput{
-		Filename:   "100%_raw_note.txt",
-		Reader:     strings.NewReader("hello postgres files"),
-		UploaderID: &adminID,
+		Filename:         "100%_raw_note.txt",
+		Reader:           strings.NewReader("hello postgres files"),
+		UploaderID:       &adminID,
+		UploaderUsername: "filesadmin",
 	})
 	if err != nil {
 		t.Fatalf("Upload txt: %v", err)
 	}
 	pdfRec, err := fileSvc.Upload(ctx, files.UploadInput{
-		Filename:   "invoice.pdf",
-		Reader:     bytes.NewReader([]byte("%PDF-1.4\n12345678901234567890\n%%EOF\n")),
-		UploaderID: &adminID,
+		Filename:         "invoice.pdf",
+		Reader:           bytes.NewReader([]byte("%PDF-1.4\n12345678901234567890\n%%EOF\n")),
+		UploaderID:       &adminID,
+		UploaderUsername: "filesadmin",
 	})
 	if err != nil {
 		t.Fatalf("Upload pdf: %v", err)
 	}
 	imgRec, err := fileSvc.Upload(ctx, files.UploadInput{
-		Filename:   "banner.png",
-		Reader:     bytes.NewReader(makeTestPNG(t, 24, 24)),
-		UploaderID: &adminID,
+		Filename:         "banner.png",
+		Reader:           bytes.NewReader(makeTestPNG(t, 24, 24)),
+		UploaderID:       &adminID,
+		UploaderUsername: "filesadmin",
 	})
 	if err != nil {
 		t.Fatalf("Upload png: %v", err)
@@ -352,91 +312,74 @@ func TestFilesPostgresLifecycleFiltersRollbackConcurrencyAndOrphanCleanup(t *tes
 	}
 	aud.setFail(nil)
 
-	// 3) Concurrent ValidateAndLockAvatarFile (FOR SHARE) vs Delete (FOR UPDATE) serialization in real PG.
+	// 3) Avatar assets are isolated from general file management and reclaimed via ScheduleAvatarDelete + CleanupOrphans.
 	avatarRec, err := fileSvc.UploadAvatar(ctx, files.UploadInput{
-		Filename:   "me.png",
-		Reader:     bytes.NewReader(makeTestPNG(t, 64, 64)),
-		UploaderID: &adminID,
+		Filename:         "me.png",
+		Reader:           bytes.NewReader(makeTestPNG(t, 64, 64)),
+		UploaderID:       &adminID,
+		UploaderUsername: "filesadmin",
 	})
 	if err != nil {
 		t.Fatalf("UploadAvatar: %v", err)
 	}
+	if avatarRec.Purpose != files.PurposeAvatar {
+		t.Fatalf("avatar purpose = %q, want %q", avatarRec.Purpose, files.PurposeAvatar)
+	}
 
+	// Avatar must not appear in general list, get, or delete endpoints.
+	if _, err := fileSvc.Get(ctx, avatarRec.ID); err == nil {
+		t.Fatal("expected Get on avatar asset to return 404")
+	}
+	if err := fileSvc.Delete(ctx, files.DeleteInput{FileID: avatarRec.ID, ActorID: &adminID}); err == nil {
+		t.Fatal("expected Delete on avatar asset to return 404")
+	} else if appErr, ok := apperr.As(err); !ok || appErr.Code != files.ErrCodeNotFound {
+		t.Fatalf("Delete(avatar) error = %v, want 404 %s", err, files.ErrCodeNotFound)
+	}
+
+	// Avatar validation/locking and signed inline delivery work in real PostgreSQL.
 	txMgr := database.NewTxManager(pool)
-	lockedCh := make(chan struct{})
-	releaseCh := make(chan struct{})
-	var bindErr, delErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		bindErr = txMgr.WithinTx(ctx, func(txCtx context.Context) error {
-			if err := fileSvc.ValidateAndLockAvatarFile(txCtx, avatarRec.ID, adminID); err != nil {
-				return err
-			}
-			close(lockedCh)
-			<-releaseCh
-			_, err := database.Executor(txCtx, pool).Exec(txCtx, `UPDATE users SET avatar_file_id = $1 WHERE id = $2`, avatarRec.ID, adminID)
+	if err := txMgr.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := fileSvc.ValidateAndLockAvatarFile(txCtx, avatarRec.ID, adminID); err != nil {
 			return err
-		})
-	}()
-
-	go func() {
-		defer wg.Done()
-		<-lockedCh
-		delErr = fileSvc.Delete(ctx, files.DeleteInput{FileID: avatarRec.ID, ActorID: &adminID})
-	}()
-
-	// Wait deterministically until PostgreSQL reports the FOR UPDATE lock waiter behind FOR SHARE.
-	<-lockedCh
-	waitTicker := time.NewTicker(5 * time.Millisecond)
-	defer waitTicker.Stop()
-	waitDeadline := time.NewTimer(3 * time.Second)
-	defer waitDeadline.Stop()
-waitForLock:
-	for {
-		var waiting bool
-		if qErr := pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1
-				FROM pg_locks
-				WHERE NOT granted
-				  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-				  AND relation = 'files'::regclass
-			)`).Scan(&waiting); qErr == nil && waiting {
-			break waitForLock
 		}
-		select {
-		case <-waitDeadline.C:
-			break waitForLock
-		case <-waitTicker.C:
+		_, err := database.Executor(txCtx, pool).Exec(txCtx, `UPDATE users SET avatar_file_id = $1 WHERE id = $2`, avatarRec.ID, adminID)
+		return err
+	}); err != nil {
+		t.Fatalf("avatar bind tx failed: %v", err)
+	}
+
+	signedAvatarURL, err := fileSvc.SignAvatarURL(ctx, avatarRec.ID)
+	if err != nil || !strings.HasPrefix(signedAvatarURL, "/api/v1/files/signed/") {
+		t.Fatalf("SignAvatarURL = (%q, %v)", signedAvatarURL, err)
+	}
+	avatarStream, err := fileSvc.OpenSignedContent(ctx, strings.TrimPrefix(signedAvatarURL, "/api/v1/files/signed/"))
+	if err != nil {
+		t.Fatalf("OpenSignedContent(avatar) = %v", err)
+	}
+	_, _ = io.ReadAll(avatarStream.Reader)
+	_ = avatarStream.Reader.Close()
+
+	// Unbind avatar and schedule asynchronous cleanup via ScheduleAvatarDelete.
+	if err := txMgr.WithinTx(ctx, func(txCtx context.Context) error {
+		if _, err := database.Executor(txCtx, pool).Exec(txCtx, `UPDATE users SET avatar_file_id = NULL WHERE id = $1`, adminID); err != nil {
+			return err
 		}
+		return fileSvc.ScheduleAvatarDelete(txCtx, avatarRec.ID)
+	}); err != nil {
+		t.Fatalf("unbind + ScheduleAvatarDelete: %v", err)
 	}
-	close(releaseCh)
-
-	wg.Wait()
-	if bindErr != nil {
-		t.Fatalf("avatar bind tx failed: %v", bindErr)
-	}
-	if appErr, ok := apperr.As(delErr); !ok || appErr.Code != files.ErrCodeInUse {
-		t.Fatalf("concurrent Delete after FOR SHARE avatar bind = %v, want 409 %s", delErr, files.ErrCodeInUse)
+	// Backdate scheduled avatar so CleanupOrphans reclaims it below.
+	if _, err := pool.Exec(ctx, `UPDATE files SET updated_at = now() - interval '5 minutes' WHERE id = $1`, avatarRec.ID); err != nil {
+		t.Fatalf("backdate scheduled avatar: %v", err)
 	}
 
-	// Unbind avatar and delete cleanly.
-	if _, err := pool.Exec(ctx, `UPDATE users SET avatar_file_id = NULL WHERE id = $1`, adminID); err != nil {
-		t.Fatalf("clear avatar_file_id: %v", err)
-	}
-	if err := fileSvc.Delete(ctx, files.DeleteInput{FileID: avatarRec.ID, ActorID: &adminID}); err != nil {
-		t.Fatalf("Delete unreferenced avatar: %v", err)
-	}
-
-	// 4) Foreign key ON DELETE SET NULL on files.uploader_id when uploader user is physically deleted.
+	// 4) Uploader snapshot survives independently after deleting the user row (no bidirectional FK cycle).
 	tempUserID := seedTestUser(t, pool, "tempuser", "tempuser@example.com")
 	tempFile, err := fileSvc.Upload(ctx, files.UploadInput{
-		Filename:   "orphan-owner.txt",
-		Reader:     strings.NewReader("owned"),
-		UploaderID: &tempUserID,
+		Filename:         "orphan-owner.txt",
+		Reader:           strings.NewReader("owned"),
+		UploaderID:       &tempUserID,
+		UploaderUsername: "tempuser",
 	})
 	if err != nil {
 		t.Fatalf("Upload tempFile: %v", err)
@@ -445,8 +388,8 @@ waitForLock:
 		t.Fatalf("delete temp user: %v", err)
 	}
 	gotTemp, err := fileSvc.Get(ctx, tempFile.ID)
-	if err != nil || gotTemp.UploaderID != nil {
-		t.Fatalf("expected ON DELETE SET NULL on files.uploader_id, got (%+v, %v)", gotTemp, err)
+	if err != nil || gotTemp.UploaderID == nil || *gotTemp.UploaderID != tempUserID || gotTemp.Uploader == nil || gotTemp.Uploader.Username != "tempuser" {
+		t.Fatalf("expected uploader snapshot preserved after user deletion, got (%+v, %v)", gotTemp, err)
 	}
 
 	// 5) Real PG CleanupOrphans across all statuses, grace periods, multi-driver filter, and TouchCleanupCandidate backoff.
@@ -482,11 +425,11 @@ waitForLock:
 		t.Fatalf("read beforeTouch: %v", err)
 	}
 
-	// Eligible for local driver: rollback.txt (failed), expiredPendingID (pending > 15m), agedDeletingID (deleting > 1m).
+	// Eligible for local driver: rollback.txt (failed), scheduled avatarRec (deleting > 1m), expiredPendingID (pending > 15m), agedDeletingID (deleting > 1m).
 	// Excluded: freshPendingID, freshDeletingID, s3FailedID (unconfigured driver), backoffFailedID (storage err -> touched).
 	cleaned, err := fileSvc.CleanupOrphans(ctx, 15*time.Minute, 50)
-	if err != nil || cleaned != 3 {
-		t.Fatalf("CleanupOrphans = (%d, %v), want (3, nil)", cleaned, err)
+	if err != nil || cleaned != 4 {
+		t.Fatalf("CleanupOrphans = (%d, %v), want (4, nil)", cleaned, err)
 	}
 
 	var afterTouch time.Time
@@ -498,7 +441,7 @@ waitForLock:
 	}
 
 	// Verify surviving rows vs deleted rows.
-	for _, shouldBeGone := range []uuid.UUID{expiredPendingID, agedDeletingID} {
+	for _, shouldBeGone := range []uuid.UUID{avatarRec.ID, expiredPendingID, agedDeletingID} {
 		var cnt int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM files WHERE id = $1`, shouldBeGone).Scan(&cnt); err != nil || cnt != 0 {
 			t.Fatalf("expected %s deleted, count=(%d, %v)", shouldBeGone, cnt, err)

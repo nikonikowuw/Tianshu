@@ -28,15 +28,14 @@
 
 ## 3. 表所有权
 
-| 模块        | 拥有表                                                   | 说明                                       |
-| ----------- | -------------------------------------------------------- | ------------------------------------------ |
-| `identity`  | `users`                                                  | 合并原 `user` + `profile`；用户资料、状态、头像引用 |
-| `access`    | `roles`、`permissions`、`user_roles`、`role_permissions`、`menus` | 合并原 `rbac` + `role`；角色/权限/关联/动态菜单树 |
-| `auth`      | `user_sessions`、`refresh_token_history`                 | 登录会话、Refresh Token 与轮换历史（重放检测） |
-| `audit`     | `audit_logs`                                             | 只写/只读审计                              |
-| `files`     | `files`                                                  | 文件元数据与存储对象                       |
-| `dashboard` | 无                                                       | 只读聚合，不拥有写表                       |
-| `setup`     | 无                                                       | 编排 identity/access/auth，不建自己的表    |
+| 模块        | 拥有表                                                               | 说明                                                   |
+| ----------- | -------------------------------------------------------------------- | ------------------------------------------------------ |
+| `account`   | `users`、`user_sessions`、`refresh_token_history`                    | 统一账户生命周期、认证、Refresh 轮换重放检测、会话、用户管理与个人中心 |
+| `access`    | `roles`、`permissions`、`user_roles`、`role_permissions`、`menus`    | 角色、权限目录、关联绑定与动态菜单树                   |
+| `audit`     | `audit_logs`                                                         | 只写/只读审计（Layer 0 横切底座）                      |
+| `files`     | `files`                                                              | 通用文件与头像资产元数据及对象存储（Layer 1 基础能力） |
+| `dashboard` | 无                                                                   | 只读聚合，不拥有写表                                   |
+| `setup`     | 无                                                                   | 编排 `account` / `access` / `audit`，不建自己的表      |
 
 规则：
 
@@ -103,7 +102,7 @@
 ### refresh_token_history
 
 - 列：`token_hash`（PK）、`session_id`（`uuid not null references user_sessions(id) on delete cascade`）、`replaced_at`（`timestamptz not null default now()`）、`expires_at`（`timestamptz not null`）。
-- 归属 `auth` 模块，豁免标准审计四字段。
+- 归属 `account` 模块，豁免标准审计四字段。
 - 索引：`idx_refresh_token_history_session_id`、`idx_refresh_token_history_expires_at`。
 - 用于识别任意代际已作废 Refresh Token 的重放，并基于 `replaced_at` 判定 30–60 秒并发刷新宽限期；过期记录随 janitor 定期清理。
 
@@ -118,14 +117,17 @@
 
 ### files
 
-- 列：`id`、`uploader_id`、`storage_driver`、`object_key`、`original_name`、`mime_type`、`size_bytes`、`sha256`、`status`、`created_at`、`updated_at`。
-- `uploader_id` `ON DELETE SET NULL`；`object_key` 唯一；`sha256` 可加索引用于去重。
+- 列：`id`、`uploader_id`、`uploader_username`、`purpose`、`storage_driver`、`object_key`、`original_name`、`mime_type`、`size_bytes`、`sha256`、`status`、`created_at`、`updated_at`。
+- `uploader_id` 无外键指向 `users`（与 `audit_logs.actor_id` 同理，消除 `users <-> files` 双向 FK 环），同时在上传时快照写入 `uploader_username`（来源 `authctx.Identity`），彻底解除 `files` 对 `account` 的反向依赖；`object_key` 唯一；`sha256` 建索引用于去重。
+- `purpose`：`general` / `avatar`（`CHECK` 约束，默认 `general`），将通用文件管理与个人头像资产隔离：
+  - 通用接口（`GET /files`、`GET /files/:id`、`GET /files/:id/content`、`POST /files/:id/signed-url`、`DELETE /files/:id`）及 `dashboard` 文件统计均只作用于 `purpose = 'general'`，头像资产不会出现在文件管理列表且不会被通用删除误删；
+  - `GET /files/signed/:token` 对通用与头像签名链接均生效；
+  - 更换/清空头像或软删除用户时，由 `account` 同事务调用 `files.ScheduleAvatarDelete` 将旧头像标记为 `deleting`，由后台 Janitor 异步回收存储对象与行。
 - `status`：`pending` / `ready` / `failed` / `deleting`；上传先落 `pending`，存储成功后置 `ready`，删除先事务标记 `deleting` 再删存储对象与行；超时 `pending`、`failed` 与待补偿 `deleting` 均由 janitor 定期清理。
-- `avatar_file_id` 引用本表；删除文件前检查未删除用户头像引用，命中返回 `409 FILES_IN_USE`。
-- 索引：`idx_files_uploader_id_created_at`、`idx_files_sha256`、`idx_files_status`、`idx_files_status_created_at`（`(status, created_at DESC, id DESC)`）、`idx_files_original_name_trgm`（`gin (original_name gin_trgm_ops)`，支撑前导通配搜索）、`idx_files_cleanup_scan`（`(storage_driver, status, updated_at, id)` 部分索引，支撑 Janitor 扫描）；`users` 表另配部分索引 `idx_users_avatar_file_id` 加速引用检查。
+- 索引：`idx_files_uploader_id_created_at`、`idx_files_sha256`、`idx_files_status`、`idx_files_status_created_at`、`idx_files_purpose_status_created_at`（`(purpose, status, created_at DESC, id DESC)`）、`idx_files_original_name_trgm`（`gin (original_name gin_trgm_ops)`，支撑前导通配搜索）、`idx_files_cleanup_scan`（`(storage_driver, status, updated_at, id)` 部分索引，支撑 Janitor 扫描）。
 - `storage_driver` 必须参与读路径；不能只按全局配置选驱动，否则切换 local/s3 后旧文件读不到。
 - `idx_files_original_name_trgm` 依赖 `pg_trgm`：迁移会优先在 `public` 创建扩展；若迁移角色无 `CREATE EXTENSION` 权限，需由 DBA 预装 `pg_trgm`，否则迁移失败而不是静默退回慢查询。
-- profile 头像绑定更新在同一事务内对目标 `files` 行加 `FOR SHARE` 锁（与 `files.Delete` 的 `FOR UPDATE` 互斥）并校验 `status = 'ready'`、安全图片 MIME、归属当前用户及 `avatars/` 前缀，避免并发删文件时依赖 `ON DELETE SET NULL` 静默清空头像或产生跨用户 IDOR。
+- profile 头像绑定更新在同一事务内通过 `files.ValidateAndLockAvatarFile` 对目标 `files` 行加 `FOR SHARE` 锁并校验 `purpose = 'avatar'`、`status = 'ready'`、安全图片 MIME、归属当前用户及 `avatars/` 前缀，杜绝跨用户 IDOR 与悬空引用。
 
 ## 5. 删除与引用策略
 
@@ -135,9 +137,10 @@
 | `user_sessions` / `refresh_token_history` | `CASCADE`                         |
 | `created_by` / `updated_by`       | `SET NULL`                        |
 | `audit_logs.actor_id`             | `SET NULL` 或无 FK，禁止 CASCADE  |
+| `files.uploader_id`               | 无 FK（快照存 `uploader_username`）|
 | `users.avatar_file_id`            | `SET NULL`                        |
 | 角色被用户引用                    | 默认 `RESTRICT`（业务层返回 409） |
-| 文件被头像引用                    | 默认 `RESTRICT` 或先置空          |
+| 头像资产生命周期                  | `purpose = 'avatar'` 隔离，换绑/清空/删用户时同事务标 `deleting` 由 Janitor 异步回收 |
 
 - 业务删除优先软删除；确需硬删除时先检查引用并写审计。
 - 所有 `ON DELETE` 行为必须在迁移中显式写出，不能依赖默认 `NO ACTION` 而无人知晓。
