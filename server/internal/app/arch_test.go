@@ -56,7 +56,7 @@ func TestArchitectureBoundaries(t *testing.T) {
 			return nil
 		}
 
-		checkEmbedAllowlist(t, relSlash, path)
+		checkEmbedAllowlist(t, relSlash, fileAST)
 		checkModuleStoreEncapsulation(t, relSlash, fileAST)
 		checkModuleInitForbidden(t, relSlash, fileAST)
 		checkModuleFlatLayout(t, relSlash)
@@ -172,21 +172,24 @@ func checkModuleTxOnlyInService(t *testing.T, relPath string, fileAST *ast.File)
 		return
 	}
 	fileName := filepath.Base(relPath)
-	if isModule && (fileName == "service.go" || (strings.HasPrefix(fileName, "service_") && strings.HasSuffix(fileName, ".go"))) {
+	if isModule && isModuleServiceFile(fileName) {
 		return
 	}
 	ast.Inspect(fileAST, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
-			switch sel.Sel.Name {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			switch node.Sel.Name {
 			case "WithinTx", "WithinReadTx":
-				t.Errorf("%s must not call .%s(...) outside module service*.go", relPath, sel.Sel.Name)
+				t.Errorf("%s must not reference .%s outside module service*.go", relPath, node.Sel.Name)
 			case "withinTx", "runInTx":
 				if isModule {
-					t.Errorf("%s must not call .%s(...) outside service*.go", relPath, sel.Sel.Name)
+					t.Errorf("%s must not reference .%s outside service*.go", relPath, node.Sel.Name)
+				}
+			}
+		case *ast.CallExpr:
+			if ident, ok := ast.Unparen(node.Fun).(*ast.Ident); ok && isModule {
+				if ident.Name == "withinTx" || ident.Name == "runInTx" {
+					t.Errorf("%s must not call %s(...) outside service*.go", relPath, ident.Name)
 				}
 			}
 		}
@@ -194,14 +197,18 @@ func checkModuleTxOnlyInService(t *testing.T, relPath string, fileAST *ast.File)
 	})
 }
 
-func checkEmbedAllowlist(t *testing.T, relPath, fullPath string) {
+func checkEmbedAllowlist(t *testing.T, relPath string, fileAST *ast.File) {
 	t.Helper()
-	raw, err := os.ReadFile(fullPath)
-	if err != nil {
-		t.Errorf("read %s: %v", relPath, err)
-		return
+	var embedDirectives []string
+	for _, group := range fileAST.Comments {
+		for _, comment := range group.List {
+			if !strings.HasPrefix(comment.Text, "//go:embed") {
+				continue
+			}
+			embedDirectives = append(embedDirectives, comment.Text)
+		}
 	}
-	if !strings.Contains(string(raw), "//go:embed") {
+	if len(embedDirectives) == 0 {
 		return
 	}
 
@@ -212,6 +219,15 @@ func checkEmbedAllowlist(t *testing.T, relPath, fullPath string) {
 
 	if !allowed {
 		t.Errorf("%s uses //go:embed outside allowed locations", relPath)
+		return
+	}
+	if isModuleLocalesFile(relPath) {
+		for _, directive := range embedDirectives {
+			pattern := strings.TrimSpace(strings.TrimPrefix(directive, "//go:embed"))
+			if pattern != "locales/*.toml" {
+				t.Errorf("%s must only embed locales/*.toml, got %q", relPath, directive)
+			}
+		}
 	}
 }
 
@@ -299,12 +315,11 @@ func verifyImportRule(t *testing.T, relPath, imp string) {
 				t.Errorf("module %s (%s) must not import sibling module %s", curDomain, relPath, targetDomain)
 			}
 		}
-		dbgenPkg := modulePrefix + "internal/modules/" + curDomain + "/internal/dbgen"
-		storePath := "internal/modules/" + curDomain + "/store.go"
-		if imp == dbgenPkg && relPath != storePath && !strings.HasPrefix(relPath, "internal/modules/"+curDomain+"/internal/dbgen/") {
-			t.Errorf("module file %s must not import %s directly (encapsulate SQL behind %s)", relPath, dbgenPkg, storePath)
-		}
 		fileName := filepath.Base(relPath)
+		dbgenPkg := modulePrefix + "internal/modules/" + curDomain + "/internal/dbgen"
+		if imp == dbgenPkg && !isModuleStoreFile(fileName) && !strings.HasPrefix(relPath, "internal/modules/"+curDomain+"/internal/dbgen/") {
+			t.Errorf("module file %s must not import %s directly (encapsulate SQL behind store*.go)", relPath, dbgenPkg)
+		}
 		if imp == "github.com/gin-gonic/gin" && !isModuleHTTPFile(fileName) {
 			t.Errorf("module non-HTTP file %s must not import %q (keep HTTP concerns in handler/router/request/middleware)", relPath, imp)
 		}
@@ -313,6 +328,14 @@ func verifyImportRule(t *testing.T, relPath, imp string) {
 			t.Errorf("cmd/server (%s) must wire via internal/app, not import %q", relPath, imp)
 		}
 	}
+}
+
+func isModuleServiceFile(fileName string) bool {
+	return fileName == "service.go" || (len(fileName) > len("service_.go") && strings.HasPrefix(fileName, "service_") && strings.HasSuffix(fileName, ".go"))
+}
+
+func isModuleStoreFile(fileName string) bool {
+	return fileName == "store.go" || (len(fileName) > len("store_.go") && strings.HasPrefix(fileName, "store_") && strings.HasSuffix(fileName, ".go"))
 }
 
 func isModuleHTTPFile(fileName string) bool {

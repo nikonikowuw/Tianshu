@@ -26,6 +26,7 @@
     │   ├── config/                  # 配置加载与校验
     │   ├── database/                # DB 连接池 + TxManager（WithinTx / WithinReadTx，通过 ctx 透传事务）
     │   ├── cache/                   # 统一 Cache 接口（默认进程内内存，可选 Redis 切换）
+    │   ├── ratelimit/               # 进程内有界固定窗口限流原语（供 httpserver 与业务模块复用）
     │   ├── storage/                 # 统一 Storage 接口（LocalFS / s3 驱动）
     │   ├── security/                # Argon2id 密码哈希、HS256 JWT（sub/sid/uname）与密码策略校验
     │   ├── i18n/                    # 多语言翻译引擎、语言解析与回退策略
@@ -42,7 +43,7 @@
             ├── locales/             # 本模块多语言文案（zh-CN.toml / en-US.toml）
             ├── locales.go           # //go:embed locales/*.toml，导出 LocalesFS（或 Messages()）供 app 注册
             ├── deps.go              # 仅当本模块依赖其他模块时创建：声明最小导出消费方接口、ServiceDeps 与所需局部结构
-            ├── store.go             # 封装 dbgen、通过 database.Executor(ctx, pool) 拾取事务、翻译 DB 错误与行映射
+            ├── store.go             # 封装 dbgen、通过 database.Executor(ctx, pool) 拾取事务、翻译 DB 错误与行映射；大模块可同包内聚拆分 store_<subfeature>.go
             ├── service.go           # 业务逻辑、状态校验与事务编排（WithinTx / WithinReadTx）；大模块可同包内聚拆分 service_<subfeature>.go
             ├── request.go           # HTTP 请求入参结构体与 binding 校验
             ├── response.go          # HTTP 响应出参结构体与模型转换函数
@@ -90,7 +91,7 @@
   2. `service.go` 只返回 `apperr.Error`，不引入 `gin.Context`，不拼接自然语言提示。
   3. `handler.go` 遇错统一执行 `_ = c.Error(err); return`，不手写 HTTP 状态码分支。
   4. `ErrorHandler` 中间件按 `ctx` 中的语言调用 `platform/i18n` 渲染 `message`，并统一翻译 `validator` 参数校验错误；未预期内部错误仅记录结构化日志，对外固定返回 HTTP `500` 与 `INTERNAL_ERROR`，禁止暴露原始 SQL 或堆栈。
-- **事务边界**：仅允许在 `service*.go` 调用 `TxManager.WithinTx` / `TxManager.WithinReadTx`；`store.go` 通过 `database.Executor(ctx, pool)` 自动拾取当前事务并绑定 `dbgen.New(exec)`，无事务时回落到连接池；业务模块与 `app` 生产代码禁止直接引用 `pgx.Tx` 或调用 `Begin` / `BeginTx`（由 `arch_test.go` 强制守卫）。
+- **事务边界**：仅允许在 `service*.go` 调用 `TxManager.WithinTx` / `TxManager.WithinReadTx`；`store*.go` 通过 `database.Executor(ctx, pool)` 自动拾取当前事务并绑定 `dbgen.New(exec)`，无事务时回落到连接池；业务模块与 `app` 生产代码禁止直接引用 `pgx.Tx` 或调用 `Begin` / `BeginTx`（由 `arch_test.go` 强制守卫）。
 - **静态资源与 SPA**：前端构建产物由 `internal/webui` 提供；API 路由优先，`NoRoute` 中 `/api/*` 未匹配仍返回 JSON 404，其余路径回退 `index.html`。详见第 6 节。
 
 ## 4. 新增业务模块固定清单
@@ -99,8 +100,8 @@
 
 1. 在 `migrations/` 新增版本化 SQL 迁移文件。
 2. 在 `internal/modules/<domain>/` 编写 `queries.sql`，在 `sqlc.yaml` 追加该模块规则并执行 `sqlc generate`。
-3. 在 `internal/modules/<domain>/` 按固定模板补齐 `model.go`、`errors.go`、`locales/{zh-CN,en-US}.toml`、`locales.go`、`store.go`、`service.go`、`request.go`、`response.go`、`handler.go`、`router.go`（存在跨模块调用时补 `deps.go`）。显式例外：`setup`、`dashboard` 这类不拥有业务表的编排/只读聚合模块可省略 `queries.sql`、`internal/dbgen/` 与 `store.go`（详见 [data-model.md](./data-model.md) 第 3 节）。
-4. 在 `internal/app/app.go` 注册 `<domain>.Messages()` 并实例化 `Service` 与 `Handler`（如需跨模块结构体转换则同步编写适配器）。
+3. 在 `internal/modules/<domain>/` 按固定模板补齐 `model.go`、`errors.go`、`locales/{zh-CN,en-US}.toml`、`locales.go`、`store.go`、`service.go`、`request.go`、`response.go`、`handler.go`、`router.go`（存在跨模块调用时补 `deps.go`）。显式例外：`setup` 这类纯跨模块编排模块可省略 `queries.sql`、`internal/dbgen/` 与 `store.go`；`dashboard` 不拥有写表，但可保留只读聚合 `queries.sql`、`internal/dbgen/` 与 `store.go`（详见 [data-model.md](./data-model.md) 第 3 节）。
+4. 在 `internal/app/app.go` 注册 `<domain>.LocalesFS` 并实例化 `Service` 与 `Handler`（如需跨模块结构体转换则同步编写适配器）。
 5. 在 `internal/app/routes.go` 将模块挂载到对应的公开或鉴权路由组。
 6. 编写单测并运行 `go test ./...` 与 linter，验证编译、依赖方向、i18n Key 唯一性与多语言完整性。
 

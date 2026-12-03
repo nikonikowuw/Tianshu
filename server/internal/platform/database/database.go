@@ -222,6 +222,12 @@ func AcquireAdvisoryXactLock(ctx context.Context, key int64) error {
 	return nil
 }
 
+// InTx reports whether ctx currently carries an active database transaction.
+func InTx(ctx context.Context) bool {
+	_, ok := TxFromContext(ctx)
+	return ok
+}
+
 // TxFromContext returns the active pgx.Tx carried in ctx, if any.
 func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
 	state, ok := txStateFromContext(ctx)

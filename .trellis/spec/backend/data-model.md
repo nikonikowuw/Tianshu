@@ -42,7 +42,7 @@
 
 - 写操作只能由拥有表的模块 `Service` 完成；跨模块通过 `deps.go` 接口 + `TxManager.WithinTx` 组合。
 - 跨模块读聚合（Dashboard）只读，不更新其他模块的表；复杂聚合用只读查询/视图，并明确归属。
-- `setup`/`dashboard` 是编排/读模型模块，可以没有 `store.go`/`dbgen`；这是对固定模块模板的显式例外。
+- `setup` 是纯跨模块编排模块，省略 `queries.sql`/`store.go`/`dbgen`；`dashboard` 是只读聚合读模型，不拥有写表，但保留只读 `queries.sql`/`store.go`/`dbgen`（这是对固定模块模板的显式例外）。
 
 ## 4. 核心表
 

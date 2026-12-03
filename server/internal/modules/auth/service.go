@@ -2,12 +2,9 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
-	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -20,6 +17,7 @@ import (
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
 	"tianshu/internal/platform/database"
+	"tianshu/internal/platform/ratelimit"
 	"tianshu/internal/platform/security"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/auditlog"
@@ -28,121 +26,13 @@ import (
 const (
 	userStatusActive              = "active"
 	userStatusDisabled            = "disabled"
-	refreshGraceWindow            = 45 * time.Second
-	maxLoginFailures              = 10
-	loginCooldownDuration         = 15 * time.Minute
-	loginFailWindowDuration       = 15 * time.Minute
 	maxLoginAccountRequestsPerMin = 10
 	loginAccountRateWindow        = time.Minute
-	accountRateSweepThreshold     = 4096
 	accountRateMaxEntries         = 16384
 	failLockShardCount            = 64
-	maxIdentifierRunes            = 255
 	maxUserAgentBytes             = 512
 	defaultSessionPurgeBatch      = int32(5000)
 )
-
-type loginFailureState struct {
-	Count        int       `json:"count"`
-	BlockedUntil time.Time `json:"blockedUntil"`
-}
-
-type accountRateBucket struct {
-	count   int
-	resetAt time.Time
-}
-
-type accountRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]accountRateBucket
-	limit   int
-	window  time.Duration
-	// capOverride bounds map size; zero means accountRateMaxEntries. Non-zero only in tests.
-	capOverride int
-}
-
-func newAccountRateLimiter(limit int, window time.Duration) *accountRateLimiter {
-	return &accountRateLimiter{
-		buckets: make(map[string]accountRateBucket),
-		limit:   limit,
-		window:  window,
-	}
-}
-
-func (l *accountRateLimiter) maxEntries() int {
-	if l.capOverride > 0 {
-		return l.capOverride
-	}
-	return accountRateMaxEntries
-}
-
-func (l *accountRateLimiter) peek(key string, now time.Time) int {
-	if l == nil || key == "" {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	bucket, ok := l.buckets[key]
-	if !ok || !now.Before(bucket.resetAt) {
-		return 0
-	}
-	if bucket.count < l.limit {
-		return 0
-	}
-	return max(int(math.Ceil(bucket.resetAt.Sub(now).Seconds())), 1)
-}
-
-func (l *accountRateLimiter) allow(key string, now time.Time) (bool, int) {
-	if l == nil || key == "" {
-		return true, 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if len(l.buckets) >= accountRateSweepThreshold {
-		for k, b := range l.buckets {
-			if !now.Before(b.resetAt) {
-				delete(l.buckets, k)
-			}
-		}
-	}
-
-	bucket, ok := l.buckets[key]
-	if !ok || !now.Before(bucket.resetAt) {
-		if !ok && len(l.buckets) >= l.maxEntries() {
-			// At capacity, evict the earliest-resetting bucket (oldest window) instead of an
-			// arbitrary entry so an attacker cannot spray identifiers to randomly drop a target's counter.
-			var oldestKey string
-			var oldestReset time.Time
-			for k, b := range l.buckets {
-				if oldestKey == "" || b.resetAt.Before(oldestReset) {
-					oldestKey, oldestReset = k, b.resetAt
-				}
-			}
-			delete(l.buckets, oldestKey)
-		}
-		l.buckets[key] = accountRateBucket{
-			count:   1,
-			resetAt: now.Add(l.window),
-		}
-		return true, 0
-	}
-
-	if bucket.count >= l.limit {
-		return false, max(int(math.Ceil(bucket.resetAt.Sub(now).Seconds())), 1)
-	}
-
-	bucket.count++
-	l.buckets[key] = bucket
-	return true, 0
-}
-
-type refreshOutcome struct {
-	result       RefreshResult
-	authErr      error
-	pendingAudit *auditlog.Entry
-}
 
 // Service implements authentication, session lifecycle, token rotation, replay detection, and soft cooldown.
 type Service struct {
@@ -161,7 +51,8 @@ type Service struct {
 	now            func() time.Time
 	purgeBatchSize int32
 	failLocks      [failLockShardCount]sync.Mutex
-	accountRateLim *accountRateLimiter
+	userRateLim    *ratelimit.FixedWindow
+	identRateLim   *ratelimit.FixedWindow
 }
 
 // NewService creates a PostgreSQL-backed auth Service.
@@ -199,7 +90,16 @@ func newServiceWithStore(cfg config.AuthConfig, s store, deps ServiceDeps) *Serv
 		log:            log,
 		now:            time.Now,
 		purgeBatchSize: defaultSessionPurgeBatch,
-		accountRateLim: newAccountRateLimiter(maxLoginAccountRequestsPerMin, loginAccountRateWindow),
+		userRateLim: ratelimit.NewFixedWindow(ratelimit.Config{
+			Limit:      maxLoginAccountRequestsPerMin,
+			Window:     loginAccountRateWindow,
+			MaxBuckets: accountRateMaxEntries,
+		}),
+		identRateLim: ratelimit.NewFixedWindow(ratelimit.Config{
+			Limit:      maxLoginAccountRequestsPerMin,
+			Window:     loginAccountRateWindow,
+			MaxBuckets: accountRateMaxEntries,
+		}),
 	}
 }
 
@@ -230,442 +130,6 @@ func (s *Service) logoutRateLimit() int {
 		return 30
 	}
 	return s.cfg.LogoutRateLimit
-}
-
-func validateLoginInput(identifier, password string) []apperr.FieldError {
-	var fields []apperr.FieldError
-	switch {
-	case identifier == "":
-		fields = append(fields, apperr.FieldError{Field: "identifier", Message: apperr.FieldRequired})
-	case utf8.RuneCountInString(identifier) > maxIdentifierRunes:
-		fields = append(fields, apperr.FieldError{Field: "identifier", Message: apperr.FieldDefault})
-	}
-	switch {
-	case password == "":
-		fields = append(fields, apperr.FieldError{Field: "password", Message: apperr.FieldRequired})
-	case utf8.RuneCountInString(password) > security.MaxPasswordLength:
-		fields = append(fields, apperr.FieldError{Field: "password", Message: apperr.FieldDefault})
-	}
-	return fields
-}
-
-// Login authenticates a user by username or email, enforces per-account rate limiting and soft cooldown,
-// creates a session, and issues tokens.
-func (s *Service) Login(ctx context.Context, input LoginInput) (LoginResult, error) {
-	identifier := strings.ToLower(strings.TrimSpace(input.Identifier))
-	if fieldErrs := validateLoginInput(identifier, input.Password); len(fieldErrs) > 0 {
-		return LoginResult{}, apperr.Validation(fieldErrs)
-	}
-
-	preKeys := preLookupFailKeys(input.ClientIP, identifier)
-	if retryAfter := s.checkLoginCooldownByKeys(ctx, preKeys); retryAfter > 0 {
-		s.recordLoginFailureAudit(ctx, nil, identifier, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
-		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
-	}
-	if retryAfter := s.accountRateLim.peek("ident:"+identifier, s.now().UTC()); retryAfter > 0 {
-		s.recordLoginFailureAudit(ctx, nil, identifier, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
-		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
-	}
-
-	creds, err := s.identity.GetAuthCredentials(ctx, identifier)
-	if err != nil {
-		if appErr, ok := apperr.As(err); ok && appErr.Status == http.StatusNotFound {
-			if allowed, retryAfter := s.accountRateLim.allow("ident:"+identifier, s.now().UTC()); !allowed {
-				s.recordLoginFailureAudit(ctx, nil, identifier, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
-				return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
-			}
-			s.hasher.VerifyDummy(input.Password)
-			s.recordLoginFailureByKeys(ctx, preKeys)
-			s.recordLoginFailureAudit(ctx, nil, identifier, input, "invalid_credentials", nil)
-			return LoginResult{}, invalidCredentialsError()
-		}
-		return LoginResult{}, err
-	}
-
-	canonKeys := canonicalFailKeys(input.ClientIP, identifier, creds.User)
-	if retryAfter := s.checkLoginCooldownByKeys(ctx, canonKeys); retryAfter > 0 {
-		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
-		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
-	}
-	if allowed, retryAfter := s.accountRateLim.allow("uid:"+creds.User.ID.String(), s.now().UTC()); !allowed {
-		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "rate_limited", map[string]any{"retryAfter": retryAfter})
-		return LoginResult{}, apperr.RateLimited().WithParams(map[string]any{"retry_after": retryAfter})
-	}
-
-	matched, needsRehash, err := s.hasher.Verify(input.Password, creds.PasswordHash)
-	if err != nil {
-		s.log.Error("stored password hash invalid", "user_id", creds.User.ID, "error", err)
-		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "invalid_credentials", nil)
-		return LoginResult{}, invalidCredentialsError()
-	}
-	if !matched {
-		s.recordLoginFailureByKeys(ctx, canonKeys)
-		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "invalid_credentials", nil)
-		return LoginResult{}, invalidCredentialsError()
-	}
-	if creds.User.Status == userStatusDisabled {
-		s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "account_disabled", nil)
-		return LoginResult{}, accountDisabledError()
-	}
-
-	return s.finalizeLogin(ctx, creds, identifier, input, canonKeys, needsRehash)
-}
-
-func (s *Service) finalizeLogin(
-	ctx context.Context,
-	creds UserCredentials,
-	identifier string,
-	input LoginInput,
-	canonKeys []string,
-	needsRehash bool,
-) (LoginResult, error) {
-	var upgradedHash string
-	if needsRehash {
-		if upgraded, hashErr := s.hasher.Hash(input.Password); hashErr != nil {
-			s.log.Warn("transparent password rehash failed", "user_id", creds.User.ID, "error", hashErr)
-		} else {
-			upgradedHash = upgraded
-		}
-	}
-
-	sessionID, err := uuid.NewV7()
-	if err != nil {
-		return LoginResult{}, apperr.Internal(fmt.Errorf("generate session uuid: %w", err))
-	}
-	rawRefresh, err := security.GenerateOpaqueToken(security.DefaultOpaqueTokenBytes)
-	if err != nil {
-		return LoginResult{}, apperr.Internal(err)
-	}
-	refreshHash := security.HashTokenSHA256(rawRefresh)
-
-	accessToken, expiresAt, err := s.jwt.SignWithUsername(creds.User.ID, sessionID, creds.User.Username)
-	if err != nil {
-		return LoginResult{}, apperr.Internal(fmt.Errorf("sign access token: %w", err))
-	}
-	ua, err := s.access.GetUserAccess(ctx, creds.User.ID)
-	if err != nil {
-		return LoginResult{}, err
-	}
-
-	err = s.withinTx(ctx, func(txCtx context.Context) error {
-		if completeErr := s.identity.CompleteLogin(txCtx, CompleteLoginInput{
-			UserID:               creds.User.ID,
-			ExpectedPasswordHash: creds.PasswordHash,
-			UpgradedPasswordHash: upgradedHash,
-		}); completeErr != nil {
-			return completeErr
-		}
-		if createErr := s.store.CreateSession(txCtx, sessionRecord{
-			ID:               sessionID,
-			UserID:           creds.User.ID,
-			RefreshTokenHash: refreshHash,
-			UserAgent:        truncateUA(input.UserAgent),
-			IPAddress:        input.ClientIP,
-			ExpiresAt:        s.now().UTC().Add(s.cfg.RefreshTokenTTL),
-		}); createErr != nil {
-			return apperr.Internal(fmt.Errorf("create session: %w", createErr))
-		}
-		if s.audit != nil {
-			userID := creds.User.ID
-			if auditErr := s.audit.Record(txCtx, auditlog.Entry{
-				ActorID:       &userID,
-				ActorUsername: creds.User.Username,
-				Action:        "auth.login",
-				Resource:      "session",
-				ResourceID:    sessionID.String(),
-				Status:        "success",
-				IPAddress:     input.ClientIP,
-				UserAgent:     input.UserAgent,
-				Metadata:      map[string]any{"identifier": identifier},
-			}); auditErr != nil {
-				return auditErr
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		if appErr, ok := apperr.As(err); ok {
-			switch {
-			case appErr.Code == ErrCodeAccountDisabled:
-				s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "account_disabled", nil)
-				return LoginResult{}, accountDisabledError()
-			case appErr.Status == http.StatusNotFound || appErr.Status == http.StatusUnauthorized:
-				s.recordLoginFailureAudit(ctx, &creds.User.ID, creds.User.Username, input, "invalid_credentials", nil)
-				return LoginResult{}, invalidCredentialsError()
-			}
-		}
-		return LoginResult{}, err
-	}
-
-	s.clearLoginFailuresByKeys(ctx, canonKeys)
-
-	user := creds.User
-	user.AvatarURL = s.resolveAvatarURL(ctx, user.AvatarFileID)
-
-	return LoginResult{
-		AccessToken:  accessToken,
-		RefreshToken: rawRefresh,
-		ExpiresAt:    expiresAt,
-		User:         user,
-		Roles:        nonNilStrings(ua.Roles),
-		Permissions:  nonNilStrings(ua.Permissions),
-	}, nil
-}
-
-func (s *Service) recordLoginFailureAudit(
-	ctx context.Context,
-	actorID *uuid.UUID,
-	actorUsername string,
-	input LoginInput,
-	reason string,
-	extra map[string]any,
-) {
-	meta := map[string]any{"reason": reason}
-	for k, v := range extra {
-		meta[k] = v
-	}
-	var actorPtr *uuid.UUID
-	if actorID != nil && *actorID != uuid.Nil {
-		idCopy := *actorID
-		actorPtr = &idCopy
-	}
-	s.recordAuditBestEffort(ctx, auditlog.Entry{
-		ActorID:       actorPtr,
-		ActorUsername: actorUsername,
-		Action:        "auth.login",
-		Resource:      "session",
-		Status:        "failure",
-		IPAddress:     input.ClientIP,
-		UserAgent:     input.UserAgent,
-		Metadata:      meta,
-	})
-}
-
-// Refresh rotates the refresh token, detects replay via refresh_token_history, and allows concurrent grace-window refreshes.
-func (s *Service) Refresh(ctx context.Context, input RefreshInput) (RefreshResult, error) {
-	rawToken := strings.TrimSpace(input.RefreshToken)
-	if rawToken == "" {
-		return RefreshResult{}, apperr.Unauthorized(apperr.CodeUnauthorized)
-	}
-	tokenHash := security.HashTokenSHA256(rawToken)
-
-	var outcome refreshOutcome
-	err := s.withinTx(ctx, func(txCtx context.Context) error {
-		sess, err := s.store.GetSessionByRefreshHashForUpdate(txCtx, tokenHash)
-		if err == nil {
-			outcome, err = s.rotateActiveSession(txCtx, sess, tokenHash, input)
-			return err
-		}
-		if !errors.Is(err, errSessionNotFound) {
-			return apperr.Internal(fmt.Errorf("lookup session by refresh hash: %w", err))
-		}
-
-		hist, histErr := s.store.GetRefreshTokenHistoryByHash(txCtx, tokenHash)
-		if errors.Is(histErr, errHistoryNotFound) {
-			outcome = refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}
-			return nil
-		}
-		if histErr != nil {
-			return apperr.Internal(fmt.Errorf("lookup refresh token history: %w", histErr))
-		}
-
-		outcome, err = s.handleHistoricalToken(txCtx, hist, input)
-		return err
-	})
-	if err != nil {
-		return RefreshResult{}, err
-	}
-	if outcome.pendingAudit != nil {
-		if outcome.pendingAudit.ActorUsername == "" && outcome.pendingAudit.ActorID != nil {
-			outcome.pendingAudit.ActorUsername = s.lookupUsernameBestEffort(ctx, *outcome.pendingAudit.ActorID)
-		}
-		s.recordAuditBestEffort(ctx, *outcome.pendingAudit)
-	}
-	if outcome.authErr != nil {
-		return RefreshResult{}, outcome.authErr
-	}
-	return outcome.result, nil
-}
-
-// rotateActiveSession returns (outcome, txErr).
-// Security revocations (disabled/deleted user) populate outcome.authErr with nil txErr
-// so the enclosing transaction commits the revocation instead of rolling it back;
-// outcome.pendingAudit is emitted after commit so an audit failure never aborts the revocation tx.
-func (s *Service) rotateActiveSession(
-	txCtx context.Context,
-	sess sessionRecord,
-	oldHash string,
-	input RefreshInput,
-) (refreshOutcome, error) {
-	// The row was locked by refresh_token_hash, but defend against a stale-read/hash-swap race:
-	// the locked session must still own exactly this token, otherwise treat it as historical.
-	if sess.RefreshTokenHash != oldHash {
-		hist, histErr := s.store.GetRefreshTokenHistoryByHash(txCtx, oldHash)
-		if errors.Is(histErr, errHistoryNotFound) {
-			return refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}, nil
-		}
-		if histErr != nil {
-			return refreshOutcome{}, apperr.Internal(fmt.Errorf("lookup refresh token history: %w", histErr))
-		}
-		return s.handleHistoricalToken(txCtx, hist, input)
-	}
-
-	now := s.now().UTC()
-	if sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
-		return refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}, nil
-	}
-
-	user, outcome, err := s.verifySessionUserActive(txCtx, sess, input)
-	if err != nil || outcome.authErr != nil {
-		return outcome, err
-	}
-
-	newRaw, err := security.GenerateOpaqueToken(security.DefaultOpaqueTokenBytes)
-	if err != nil {
-		return refreshOutcome{}, apperr.Internal(err)
-	}
-	newHash := security.HashTokenSHA256(newRaw)
-	newExp := now.Add(s.cfg.RefreshTokenTTL)
-
-	if err := s.store.InsertRefreshTokenHistory(txCtx, oldHash, sess.ID, now, sess.ExpiresAt); err != nil {
-		return refreshOutcome{}, apperr.Internal(fmt.Errorf("record refresh token history: %w", err))
-	}
-	if err := s.store.RotateSessionRefreshToken(
-		txCtx,
-		sess.ID,
-		newHash,
-		truncateUA(input.UserAgent),
-		input.ClientIP,
-		newExp,
-	); err != nil {
-		return refreshOutcome{}, apperr.Internal(fmt.Errorf("rotate session refresh token: %w", err))
-	}
-
-	accessToken, accessExp, err := s.jwt.SignWithUsername(user.ID, sess.ID, user.Username)
-	if err != nil {
-		return refreshOutcome{}, apperr.Internal(fmt.Errorf("sign refreshed access token: %w", err))
-	}
-
-	return refreshOutcome{
-		result: RefreshResult{
-			AccessToken:  accessToken,
-			RefreshToken: newRaw,
-			RotateCookie: true,
-			ExpiresAt:    accessExp,
-		},
-	}, nil
-}
-
-// handleHistoricalToken returns (outcome, txErr) so replay and disabled-user revocations commit cleanly.
-func (s *Service) handleHistoricalToken(
-	txCtx context.Context,
-	hist refreshHistoryRecord,
-	input RefreshInput,
-) (refreshOutcome, error) {
-	sess, err := s.store.GetSessionByIDForUpdate(txCtx, hist.SessionID)
-	if errors.Is(err, errSessionNotFound) {
-		return refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}, nil
-	}
-	if err != nil {
-		return refreshOutcome{}, apperr.Internal(fmt.Errorf("lookup historical session: %w", err))
-	}
-
-	now := s.now().UTC()
-	if sess.RevokedAt == nil && !now.Before(sess.ExpiresAt) {
-		return refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}, nil
-	}
-
-	// Outside concurrent refresh grace window: treat as token theft/replay and revoke entire session.
-	if now.Sub(hist.ReplacedAt) > refreshGraceWindow {
-		if sess.RevokedAt == nil {
-			if _, _, revErr := s.store.RevokeSession(txCtx, sess.ID); revErr != nil {
-				return refreshOutcome{}, apperr.Internal(fmt.Errorf("revoke replayed session: %w", revErr))
-			}
-		}
-		userID := sess.UserID
-		s.log.Warn("refresh token replay detected; session revoked",
-			"session_id", sess.ID.String(),
-			"user_id", sess.UserID.String(),
-		)
-		return refreshOutcome{
-			authErr: refreshReusedError(),
-			pendingAudit: &auditlog.Entry{
-				ActorID:    &userID,
-				Action:     "auth.refresh_replay",
-				Resource:   "session",
-				ResourceID: sess.ID.String(),
-				Status:     "failure",
-				IPAddress:  input.ClientIP,
-				UserAgent:  input.UserAgent,
-				Metadata: map[string]any{
-					"reason":    "refresh_token_reused",
-					"sessionId": sess.ID.String(),
-				},
-			},
-		}, nil
-	}
-
-	// Inside grace window, an already-revoked session (e.g. concurrent tab refresh after logout)
-	// fails cleanly as 401 AUTH_UNAUTHORIZED rather than misreporting token theft.
-	if sess.RevokedAt != nil {
-		return refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}, nil
-	}
-
-	user, outcome, err := s.verifySessionUserActive(txCtx, sess, input)
-	if err != nil || outcome.authErr != nil {
-		return outcome, err
-	}
-
-	accessToken, accessExp, err := s.jwt.SignWithUsername(user.ID, sess.ID, user.Username)
-	if err != nil {
-		return refreshOutcome{}, apperr.Internal(fmt.Errorf("sign grace-window access token: %w", err))
-	}
-
-	return refreshOutcome{
-		result: RefreshResult{
-			AccessToken:  accessToken,
-			RotateCookie: false,
-			ExpiresAt:    accessExp,
-		},
-	}, nil
-}
-
-func (s *Service) verifySessionUserActive(
-	txCtx context.Context,
-	sess sessionRecord,
-	input RefreshInput,
-) (User, refreshOutcome, error) {
-	user, err := s.identity.GetByID(txCtx, sess.UserID)
-	if err != nil {
-		if appErr, ok := apperr.As(err); ok && appErr.Status == http.StatusNotFound {
-			if _, _, revErr := s.store.RevokeSession(txCtx, sess.ID); revErr != nil {
-				return User{}, refreshOutcome{}, apperr.Internal(fmt.Errorf("revoke deleted user session: %w", revErr))
-			}
-			return User{}, refreshOutcome{authErr: apperr.Unauthorized(apperr.CodeUnauthorized)}, nil
-		}
-		return User{}, refreshOutcome{}, err
-	}
-	if user.Status == userStatusDisabled {
-		if revErr := s.store.RevokeAllUserSessions(txCtx, sess.UserID); revErr != nil {
-			return User{}, refreshOutcome{}, apperr.Internal(fmt.Errorf("revoke disabled user sessions: %w", revErr))
-		}
-		userID := user.ID
-		return User{}, refreshOutcome{
-			authErr: accountDisabledError(),
-			pendingAudit: &auditlog.Entry{
-				ActorID:       &userID,
-				ActorUsername: user.Username,
-				Action:        "auth.refresh",
-				Resource:      "session",
-				ResourceID:    sess.ID.String(),
-				Status:        "failure",
-				IPAddress:     input.ClientIP,
-				UserAgent:     input.UserAgent,
-				Metadata:      map[string]any{"reason": "account_disabled"},
-			},
-		}, nil
-	}
-	return user, refreshOutcome{}, nil
 }
 
 // Logout revokes the current session identified by refresh token (current or historical) or access token/session ID
@@ -758,26 +222,6 @@ func (s *Service) Logout(ctx context.Context, input LogoutInput) error {
 	return nil
 }
 
-func (s *Service) lookupUsernameBestEffort(ctx context.Context, userID uuid.UUID) string {
-	if userID == uuid.Nil || s.identity == nil {
-		return ""
-	}
-	u, err := s.identity.GetByID(ctx, userID)
-	if err != nil {
-		return ""
-	}
-	return u.Username
-}
-
-func (s *Service) recordAuditBestEffort(ctx context.Context, entry auditlog.Entry) {
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Record(ctx, entry); err != nil {
-		s.log.Warn("record auth audit log failed", "action", entry.Action, "error", err)
-	}
-}
-
 // Me returns the authenticated user's profile together with fresh roles and permissions.
 // It verifies the caller's session_id is still active so a device kicked offline during the
 // residual access-token window cannot keep using this endpoint to restore an authenticated state.
@@ -814,69 +258,6 @@ func (s *Service) Me(ctx context.Context, userID, sessionID uuid.UUID) (MeResult
 		Roles:       nonNilStrings(ua.Roles),
 		Permissions: nonNilStrings(ua.Permissions),
 	}, nil
-}
-
-// wrapAppErr ensures cross-module dependency failures always cross auth.Service boundaries as *apperr.Error.
-func wrapAppErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	if appErr, ok := apperr.As(err); ok {
-		return appErr
-	}
-	return apperr.Internal(err)
-}
-
-// RevokeAllUserSessions revokes every active session of userID and participates in the caller's tx via ctx.
-func (s *Service) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error {
-	return s.sessions.RevokeAllUserSessions(ctx, userID)
-}
-
-// listActiveUserSessions returns non-revoked, non-expired sessions owned by userID.
-func (s *Service) listActiveUserSessions(ctx context.Context, userID uuid.UUID) ([]ActiveSession, error) {
-	items, err := s.store.ListActiveUserSessions(ctx, userID)
-	if err != nil {
-		return nil, apperr.Internal(fmt.Errorf("list active user sessions for %s: %w", userID, err))
-	}
-	if items == nil {
-		return make([]ActiveSession, 0), nil
-	}
-	return items, nil
-}
-
-// IsSessionActive reports whether sessionID belongs to userID and is neither revoked nor expired.
-func (s *Service) IsSessionActive(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	return s.sessions.IsSessionActive(ctx, userID, sessionID)
-}
-
-// LockActiveSessionForShare locks sessionID FOR SHARE within an active transaction and reports whether it is active.
-func (s *Service) LockActiveSessionForShare(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	return s.sessions.LockActiveSessionForShare(ctx, userID, sessionID)
-}
-
-// lockActiveSessionForShareUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
-func (s *Service) lockActiveSessionForShareUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	return s.sessions.lockActiveSessionForShareUnlocked(ctx, userID, sessionID)
-}
-
-// revokeUserSession revokes a single active session owned by userID and reports whether a row was revoked.
-func (s *Service) revokeUserSession(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	return s.sessions.revokeUserSession(ctx, userID, sessionID)
-}
-
-// revokeUserSessionUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
-func (s *Service) revokeUserSessionUnlocked(ctx context.Context, userID, sessionID uuid.UUID) (bool, error) {
-	return s.sessions.revokeUserSessionUnlocked(ctx, userID, sessionID)
-}
-
-// RevokeOtherUserSessions revokes all active sessions owned by userID except keepSessionID.
-func (s *Service) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
-	return s.sessions.RevokeOtherUserSessions(ctx, userID, keepSessionID)
-}
-
-// revokeOtherUserSessionsUnlocked expects the caller to hold acquireUserSessionLock(ctx, userID).
-func (s *Service) revokeOtherUserSessionsUnlocked(ctx context.Context, userID, keepSessionID uuid.UUID) (int64, error) {
-	return s.sessions.revokeOtherUserSessionsUnlocked(ctx, userID, keepSessionID)
 }
 
 // PurgeExpiredSessions deletes refresh token history and user sessions that expired earlier than retention ago.
@@ -922,6 +303,37 @@ func (s *Service) PurgeExpiredSessions(ctx context.Context, retention time.Durat
 	return totalDeleted, nil
 }
 
+func (s *Service) lookupUsernameBestEffort(ctx context.Context, userID uuid.UUID) string {
+	if userID == uuid.Nil || s.identity == nil {
+		return ""
+	}
+	u, err := s.identity.GetByID(ctx, userID)
+	if err != nil {
+		return ""
+	}
+	return u.Username
+}
+
+func (s *Service) recordAuditBestEffort(ctx context.Context, entry auditlog.Entry) {
+	if s.audit == nil {
+		return
+	}
+	if err := s.audit.Record(ctx, entry); err != nil {
+		s.log.Warn("record auth audit log failed", "action", entry.Action, "error", err)
+	}
+}
+
+// wrapAppErr ensures cross-module dependency failures always cross auth.Service boundaries as *apperr.Error.
+func wrapAppErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if appErr, ok := apperr.As(err); ok {
+		return appErr
+	}
+	return apperr.Internal(err)
+}
+
 func (s *Service) resolveAvatarURL(ctx context.Context, fileID *uuid.UUID) *string {
 	if s.avatarSigner == nil || fileID == nil || *fileID == uuid.Nil {
 		return nil
@@ -935,139 +347,6 @@ func (s *Service) resolveAvatarURL(ctx context.Context, fileID *uuid.UUID) *stri
 		return nil
 	}
 	return &url
-}
-
-func (s *Service) failLockForKey(key string) *sync.Mutex {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return &s.failLocks[h.Sum32()%failLockShardCount]
-}
-
-func (s *Service) checkLoginCooldownByKeys(ctx context.Context, keys []string) int {
-	if s.cache == nil {
-		return 0
-	}
-	now := s.now().UTC()
-	var maxRetry int
-	for _, key := range keys {
-		raw, err := s.cache.Get(ctx, key)
-		if err != nil {
-			if !errors.Is(err, cache.ErrNotFound) {
-				s.log.Warn("read login cooldown cache failed", "key", key, "error", err)
-			}
-			continue
-		}
-		var st loginFailureState
-		if err := json.Unmarshal(raw, &st); err != nil {
-			s.log.Warn("unmarshal login cooldown state failed", "key", key, "error", err)
-			continue
-		}
-		if now.Before(st.BlockedUntil) {
-			secs := max(int(math.Ceil(st.BlockedUntil.Sub(now).Seconds())), 1)
-			if secs > maxRetry {
-				maxRetry = secs
-			}
-		}
-	}
-	return maxRetry
-}
-
-func (s *Service) recordLoginFailureByKeys(ctx context.Context, keys []string) {
-	if s.cache == nil {
-		return
-	}
-	now := s.now().UTC()
-	for _, key := range keys {
-		mu := s.failLockForKey(key)
-		mu.Lock()
-		var st loginFailureState
-		raw, err := s.cache.Get(ctx, key)
-		if err == nil {
-			if unmarshalErr := json.Unmarshal(raw, &st); unmarshalErr != nil {
-				s.log.Warn("unmarshal login cooldown state failed", "key", key, "error", unmarshalErr)
-				st = loginFailureState{}
-			} else if !st.BlockedUntil.IsZero() && !now.Before(st.BlockedUntil) {
-				st = loginFailureState{}
-			}
-		} else if !errors.Is(err, cache.ErrNotFound) {
-			s.log.Warn("read login cooldown cache failed", "key", key, "error", err)
-		}
-
-		st.Count++
-		ttl := loginFailWindowDuration
-		if st.Count >= maxLoginFailures {
-			st.BlockedUntil = now.Add(loginCooldownDuration)
-			ttl = loginCooldownDuration
-		}
-		encoded, marshalErr := json.Marshal(st)
-		if marshalErr != nil {
-			s.log.Warn("marshal login cooldown state failed", "key", key, "error", marshalErr)
-		} else if setErr := s.cache.Set(ctx, key, encoded, ttl); setErr != nil {
-			s.log.Warn("write login cooldown cache failed", "key", key, "error", setErr)
-		}
-		mu.Unlock()
-	}
-}
-
-func (s *Service) clearLoginFailuresByKeys(ctx context.Context, keys []string) {
-	if s.cache == nil {
-		return
-	}
-	for _, key := range keys {
-		mu := s.failLockForKey(key)
-		mu.Lock()
-		if err := s.cache.Delete(ctx, key); err != nil {
-			s.log.Warn("delete login cooldown cache failed", "key", key, "error", err)
-		}
-		mu.Unlock()
-	}
-}
-
-func preLookupFailKeys(ip, identifier string) []string {
-	keys := make([]string, 0, 2)
-	if identifier != "" {
-		keys = append(keys, "auth:fail:acct:"+identifier)
-		if ip != "" {
-			keys = append(keys, "auth:fail:ipacct:"+ip+":"+identifier)
-		}
-	}
-	return keys
-}
-
-func canonicalFailKeys(ip, identifier string, user User) []string {
-	seen := make(map[string]struct{}, 8)
-	keys := make([]string, 0, 8)
-	addSubject := func(subject string) {
-		if subject == "" {
-			return
-		}
-		k1 := "auth:fail:acct:" + subject
-		if _, dup := seen[k1]; !dup {
-			seen[k1] = struct{}{}
-			keys = append(keys, k1)
-		}
-		if ip != "" {
-			k2 := "auth:fail:ipacct:" + ip + ":" + subject
-			if _, dup := seen[k2]; !dup {
-				seen[k2] = struct{}{}
-				keys = append(keys, k2)
-			}
-		}
-	}
-
-	if user.ID != uuid.Nil {
-		addSubject("uid:" + user.ID.String())
-	}
-	if uname := strings.ToLower(strings.TrimSpace(user.Username)); uname != "" {
-		addSubject(uname)
-	}
-	if email := strings.ToLower(strings.TrimSpace(user.Email)); email != "" {
-		addSubject(email)
-	}
-	if ident := strings.ToLower(strings.TrimSpace(identifier)); ident != "" {
-		addSubject(ident)
-	}
-	return keys
 }
 
 func (s *Service) withinTx(ctx context.Context, fn func(ctx context.Context) error) error {

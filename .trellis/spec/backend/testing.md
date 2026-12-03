@@ -80,7 +80,7 @@
   - `shared/*` 是无框架叶子包（禁 import `platform/*`、`modules/*`、`app`、`webui`、`gin`、`pgx`）；
   - `webui` 只依赖标准库；
   - 模块内仅 HTTP 文件（`handler.go`、`router.go`、`request.go`、`middleware.go`）允许 import `gin`。
-- 检查 `modules/*/internal/dbgen` 不被模块外及本模块 `store.go` 以外文件引用。
+- 检查 `modules/*/internal/dbgen` 不被模块外及本模块 `store*.go` 以外文件引用。
 - 检查事务边界：业务模块与 `internal/app` 禁止直用 `pgx.Tx` / `Begin` / `BeginTx`；`WithinTx` / `WithinReadTx`（及模块内 `withinTx` / `runInTx`）仅允许在模块 `service*.go` 内调用。
 - 检查前端静态资源 `//go:embed` 只出现在 `internal/webui`；全仓 `//go:embed` 仅允许出现在白名单路径（`internal/webui`、内嵌 SQL 迁移、`internal/platform/i18n` 以及 `internal/modules/*/locales.go` 的 `locales/*.toml`）。
 - 检查路由是否都挂了鉴权/权限中间件；公开路由必须有显式白名单。

@@ -53,7 +53,10 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	}
 	count, err := s.identity.CountUsers(ctx)
 	if err != nil {
-		return Status{}, err
+		if appErr, ok := apperr.As(err); ok {
+			return Status{}, appErr
+		}
+		return Status{}, apperr.Internal(err)
 	}
 	return Status{Initialized: count > 0}, nil
 }
