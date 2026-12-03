@@ -64,6 +64,7 @@ type AvatarURLSigner interface {
 type ServiceDeps struct {
 	Identity     IdentityProvider
 	Access       AccessProvider
+	Sessions     *SessionRegistry // shared session registry; nil builds one from the Service's own store
 	Hasher       PasswordVerifier
 	JWT          *security.JWTManager
 	Tx           TxRunner

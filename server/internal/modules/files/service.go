@@ -59,12 +59,11 @@ type Service struct {
 	avatarRef           AvatarRefChecker
 	audit               auditlog.Recorder
 	log                 *slog.Logger
-	signer              *urlSigner
-	signedURLPathPrefix string
+	issuer              signedURLIssuer
+	avatars             *AvatarGateway
 	maxFileSizeBytes    int64
 	maxAvatarSizeBytes  int64
 	uploadRateLimitPerM int
-	signedURLTTL        time.Duration
 	allowedMIMETypes    map[string]mimeRule
 	allowedExtensions   []string
 	now                 func() time.Time
@@ -101,10 +100,6 @@ func newServiceWithStore(
 	if maxAvatar <= 0 {
 		maxAvatar = defaultMaxAvatarSizeBytes
 	}
-	ttl := cfg.SignedURLTTL
-	if ttl <= 0 {
-		ttl = defaultSignedURLTTL
-	}
 	uploadRateLimit := cfg.UploadRateLimit
 	if uploadRateLimit < 1 {
 		uploadRateLimit = uploadRateLimitPerMinute
@@ -115,6 +110,11 @@ func newServiceWithStore(
 	}
 
 	allowedMIMETypes := buildAllowedMIMEMap(cfg.AllowedMIMETypes)
+	issuer := newSignedURLIssuer(cfg)
+	avatars := deps.Avatars
+	if avatars == nil {
+		avatars = newAvatarGatewayWithStore(s, issuer)
+	}
 	return &Service{
 		store:               s,
 		storage:             reg,
@@ -123,12 +123,11 @@ func newServiceWithStore(
 		avatarRef:           deps.AvatarRef,
 		audit:               deps.Audit,
 		log:                 log,
-		signer:              newURLSigner(cfg.SignedURLSecret),
-		signedURLPathPrefix: normalizeSignedURLPathPrefix(cfg.SignedURLPathPrefix),
+		issuer:              issuer,
+		avatars:             avatars,
 		maxFileSizeBytes:    maxFile,
 		maxAvatarSizeBytes:  maxAvatar,
 		uploadRateLimitPerM: uploadRateLimit,
-		signedURLTTL:        ttl,
 		allowedMIMETypes:    allowedMIMETypes,
 		allowedExtensions:   buildAllowedExtensions(allowedMIMETypes),
 		now:                 time.Now,
@@ -209,36 +208,12 @@ func (s *Service) UploadAvatar(ctx context.Context, input UploadInput) (File, er
 // ValidateAndLockAvatarFile acquires a FOR SHARE row lock on fileID within the caller's
 // transaction and verifies that it is a ready avatar image uploaded by ownerID.
 func (s *Service) ValidateAndLockAvatarFile(ctx context.Context, fileID, ownerID uuid.UUID) error {
-	if fileID == uuid.Nil || ownerID == uuid.Nil {
-		return errFileNotFound()
-	}
-	rec, err := s.store.GetFileByIDForShare(ctx, fileID)
-	if errors.Is(err, errRecordNotFound) {
-		return errFileNotFound()
-	}
-	if err != nil {
-		return apperr.Internal(fmt.Errorf("lock avatar file %s: %w", fileID, err))
-	}
-	if rec.Status != StatusReady ||
-		!isAllowedImageMIME(rec.MIMEType) ||
-		!strings.HasPrefix(rec.ObjectKey, "avatars/") ||
-		rec.UploaderID == nil ||
-		*rec.UploaderID != ownerID {
-		return errFileNotFound()
-	}
-	return nil
+	return s.avatars.ValidateAndLockAvatarFile(ctx, fileID, ownerID)
 }
 
 // SignAvatarURL mints a short-lived inline signed URL path for a ready avatar file.
 func (s *Service) SignAvatarURL(ctx context.Context, fileID uuid.UUID) (string, error) {
-	if fileID == uuid.Nil {
-		return "", nil
-	}
-	res, err := s.CreateSignedURL(ctx, fileID, DispositionInline)
-	if err != nil {
-		return "", err
-	}
-	return res.URL, nil
+	return s.avatars.signAvatarURLAt(ctx, fileID, s.now())
 }
 
 func (s *Service) persistPreparedUpload(
@@ -429,21 +404,12 @@ func (s *Service) CreateSignedURL(ctx context.Context, id uuid.UUID, requestedDi
 		return SignedURLResult{}, apperr.Internal(fmt.Errorf("get file for signed url: %w", err))
 	}
 
-	effective := effectiveDisposition(rec.MIMEType, disp)
-	expiresAt := s.now().UTC().Add(s.signedURLTTL)
-	token, err := s.signer.Sign(rec.ID, effective, expiresAt)
-	if err != nil {
-		return SignedURLResult{}, apperr.Internal(fmt.Errorf("sign file url: %w", err))
-	}
-	return SignedURLResult{
-		URL:       s.signedURLPathPrefix + token,
-		ExpiresAt: expiresAt,
-	}, nil
+	return s.issuer.issue(rec, disp, s.now())
 }
 
 // OpenSignedContent verifies a short-lived signed token and streams the underlying file content.
 func (s *Service) OpenSignedContent(ctx context.Context, token string) (ContentStream, error) {
-	fileID, disposition, err := s.signer.Verify(token, s.now())
+	fileID, disposition, err := s.issuer.signer.Verify(token, s.now())
 	if err != nil {
 		return ContentStream{}, err
 	}

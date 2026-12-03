@@ -97,10 +97,6 @@ func TestAdaptersRejectNilServices(t *testing.T) {
 	_, err = filesAdapter.SignAvatarURL(ctx, uid)
 	assertInternal(t, "identityFilesAdapter.SignAvatarURL", err)
 
-	signerAdapter := &authAvatarSignerAdapter{}
-	_, err = signerAdapter.SignAvatarURL(ctx, uid)
-	assertInternal(t, "authAvatarSignerAdapter.SignAvatarURL", err)
-
 	setupAdapter := &setupIdentityAdapter{}
 	_, err = setupAdapter.CountUsers(ctx)
 	assertInternal(t, "setupIdentityAdapter.CountUsers", err)

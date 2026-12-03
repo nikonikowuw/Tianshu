@@ -195,7 +195,8 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 		t.Fatalf("SyncCatalog: %v", err)
 	}
 
-	sessAdapter := &authSessionAdapter{}
+	sessionRegistry := auth.NewSessionRegistry(pool)
+	sessAdapter := &authSessionAdapter{svc: sessionRegistry}
 	idSvc := identity.NewService(pool, hasher, identity.ServiceDeps{
 		Tx:       tx,
 		Roles:    &accessAdapter{svc: accessSvc},
@@ -206,13 +207,13 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 	authSvc := auth.NewService(config.Default().Auth, pool, auth.ServiceDeps{
 		Identity: &authIdentityBridge{svc: idSvc},
 		Access:   &authAccessBridge{svc: accessSvc},
+		Sessions: sessionRegistry,
 		Hasher:   hasher,
 		JWT:      jwtMgr,
 		Tx:       tx,
 		Cache:    mem,
 		Log:      log,
 	})
-	sessAdapter.svc = authSvc
 
 	u1, err := idSvc.CreateInitialAdmin(ctx, identity.CreateInitialAdminInput{
 		Username: "admin1",
@@ -882,7 +883,7 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 }
 
 type authSessionAdapter struct {
-	svc *auth.Service
+	svc *auth.SessionRegistry
 }
 
 func (a *authSessionAdapter) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error {
@@ -902,7 +903,7 @@ func (a *authSessionAdapter) RevokeOtherUserSessions(ctx context.Context, userID
 }
 
 type filesAvatarAdapter struct {
-	svc *files.Service
+	svc *files.AvatarGateway
 }
 
 func (a *filesAvatarAdapter) ValidateAndLockAvatarFile(ctx context.Context, fileID, ownerID uuid.UUID) error {
@@ -1020,8 +1021,15 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 	}
 
 	auditSvc := audit.NewService(pool)
-	sessAdapter := &authSessionAdapter{}
-	filesAdapter := &filesAvatarAdapter{}
+	// Mirror internal/app wiring: store-only capabilities first, no adapter backfill.
+	sessionRegistry := auth.NewSessionRegistry(pool)
+	filesCfg := files.ServiceConfig{
+		SignedURLSecret: "integration-test-signed-secret-at-least-32b",
+		SignedURLTTL:    5 * time.Minute,
+	}
+	avatarGateway := files.NewAvatarGateway(pool, filesCfg)
+	sessAdapter := &authSessionAdapter{svc: sessionRegistry}
+	filesAdapter := &filesAvatarAdapter{svc: avatarGateway}
 	idSvc := identity.NewService(pool, hasher, identity.ServiceDeps{
 		Tx:       tx,
 		Sessions: sessAdapter,
@@ -1049,16 +1057,13 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	fileBridge := &filesIdentityBridge{svc: idSvc}
-	fileSvc := files.NewService(pool, reg, files.ServiceConfig{
-		SignedURLSecret: "integration-test-signed-secret-at-least-32b",
-		SignedURLTTL:    5 * time.Minute,
-	}, files.ServiceDeps{
+	fileSvc := files.NewService(pool, reg, filesCfg, files.ServiceDeps{
 		Tx:        tx,
 		Actors:    fileBridge,
 		AvatarRef: fileBridge,
+		Avatars:   avatarGateway,
 		Log:       log,
 	})
-	filesAdapter.svc = fileSvc
 
 	authSvc := auth.NewService(
 		config.Default().Auth,
@@ -1066,16 +1071,16 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 		auth.ServiceDeps{
 			Identity:     &authIdentityBridge{svc: idSvc},
 			Access:       &authAccessBridge{svc: accessSvc},
+			Sessions:     sessionRegistry,
 			Hasher:       hasher,
 			JWT:          jwtMgr,
 			Tx:           tx,
 			Cache:        mem,
 			Audit:        auditSvc,
-			AvatarSigner: filesAdapter,
+			AvatarSigner: avatarGateway,
 			Log:          log,
 		},
 	)
-	sessAdapter.svc = authSvc
 
 	user, err := idSvc.CreateInitialAdmin(ctx, identity.CreateInitialAdminInput{
 		Username:    "profileuser",
