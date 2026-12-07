@@ -44,21 +44,25 @@ var menuCodePattern = regexp.MustCompile(menuCodeRegexSource)
 
 // Service owns menu writes and filters user navigation using read-only permissions.
 type Service struct {
-	store            menuStore
-	tx               TxRunner
-	audit            auditlog.Recorder
-	i18n             *i18n.Bundle
-	log              *slog.Logger
-	permissionCodes  func(context.Context, uuid.UUID) ([]string, error)
-	isPermissionCode func(string) bool
+	store       menuStore
+	tx          TxRunner
+	audit       auditlog.Recorder
+	i18n        *i18n.Bundle
+	log         *slog.Logger
+	permissions PermissionReader
+	catalog     PermissionCatalog
 }
 
 // NewService constructs the PostgreSQL-backed navigation service.
-func NewService(pool *pgxpool.Pool, deps ServiceDeps) *Service {
-	if deps.Tx == nil && pool != nil {
-		deps.Tx = database.NewTxManager(pool)
+func NewService(pool *pgxpool.Pool, deps ...ServiceDeps) *Service {
+	var resolved ServiceDeps
+	if len(deps) > 0 {
+		resolved = deps[0]
 	}
-	return newServiceWithStore(newStore(pool), deps)
+	if resolved.Tx == nil && pool != nil {
+		resolved.Tx = database.NewTxManager(pool)
+	}
+	return newServiceWithStore(newStore(pool), resolved)
 }
 
 func newServiceWithStore(store menuStore, deps ServiceDeps) *Service {
@@ -67,7 +71,7 @@ func newServiceWithStore(store menuStore, deps ServiceDeps) *Service {
 	}
 	return &Service{
 		store: store, tx: deps.Tx, audit: deps.Audit, i18n: deps.I18n, log: deps.Log,
-		permissionCodes: deps.PermissionCodes, isPermissionCode: deps.IsPermissionCode,
+		permissions: deps.Permissions, catalog: deps.Catalog,
 	}
 }
 
@@ -112,10 +116,10 @@ func (s *Service) ListMenuTree(ctx context.Context) ([]Menu, error) {
 
 // ListUserMenuTree returns the active, visible navigation tree filtered by userID's permissions.
 func (s *Service) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([]Menu, error) {
-	if s.permissionCodes == nil {
+	if s.permissions == nil {
 		return nil, apperr.Internal(errors.New("navigation service: permission reader not configured"))
 	}
-	permissions, err := s.permissionCodes(ctx, userID)
+	permissions, err := s.permissions.PermissionCodes(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +172,7 @@ func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, 
 	if status != MenuStatusActive && status != MenuStatusDisabled {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "status", Message: ErrCodeInvalidMenuStatus})
 	}
-	if permCode != "" && (s.isPermissionCode == nil || !s.isPermissionCode(permCode)) {
+	if permCode != "" && (s.catalog == nil || !s.catalog.IsPermissionCode(permCode)) {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "permissionCode", Message: ErrCodeInvalidPermissionCode})
 	}
 	if len(fieldErrs) > 0 {
@@ -268,7 +272,7 @@ func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, 
 	}
 	if input.PermissionCode != nil {
 		pc := strings.TrimSpace(*input.PermissionCode)
-		if pc != "" && (s.isPermissionCode == nil || !s.isPermissionCode(pc)) {
+		if pc != "" && (s.catalog == nil || !s.catalog.IsPermissionCode(pc)) {
 			fieldErrs = append(fieldErrs, apperr.FieldError{Field: "permissionCode", Message: ErrCodeInvalidPermissionCode})
 		}
 	}

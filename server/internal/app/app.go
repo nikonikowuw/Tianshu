@@ -233,12 +233,12 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 
 	// Layer 2 (account and navigation capabilities — depend strictly downward):
 	navigationSvc := navigation.NewService(a.db, navigation.ServiceDeps{
-		Tx:               a.tx,
-		Audit:            auditSvc,
-		I18n:             a.i18n,
-		Log:              a.log,
-		PermissionCodes:  accessSvc.Authorization().PermissionCodes,
-		IsPermissionCode: access.IsValidPermissionCode,
+		Tx:          a.tx,
+		Audit:       auditSvc,
+		I18n:        a.i18n,
+		Log:         a.log,
+		Permissions: accessSvc.Authorization(),
+		Catalog:     navigation.PermissionCatalogFunc(access.IsValidPermissionCode),
 	})
 	if opts.syncStartupCatalogs {
 		if err := syncStartupCatalogs(ctx, a.tx, accessSvc, navigationSvc); err != nil {

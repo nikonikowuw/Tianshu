@@ -154,3 +154,10 @@ func (f *fakeStore) DeleteMenu(_ context.Context, id uuid.UUID) error {
 	}
 	return nil
 }
+
+// permissionReaderFunc adapts a plain function to PermissionReader for tests.
+type permissionReaderFunc func(context.Context, uuid.UUID) ([]string, error)
+
+func (f permissionReaderFunc) PermissionCodes(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	return f(ctx, userID)
+}

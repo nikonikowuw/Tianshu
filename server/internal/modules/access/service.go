@@ -19,6 +19,9 @@ import (
 const (
 	auditStatusSuccess = "success"
 
+	// catalogSyncAdvisoryLockKey serializes startup catalog synchronization.
+	// server/internal/app/service_catalog_test.go mirrors this value to observe that the lock
+	// outlives the permission phase; update both places together.
 	catalogSyncAdvisoryLockKey = int64(0x7469616e73687504)
 )
 

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"tianshu/internal/modules/access"
@@ -83,7 +85,7 @@ func TestStartupCatalogsRollBackTogether(t *testing.T) {
 	tx := database.NewTxManager(pool)
 	rbac := access.NewService(pool, access.ServiceDeps{Tx: tx})
 	menus := navigation.NewService(pool, navigation.ServiceDeps{
-		Tx: tx, PermissionCodes: rbac.Authorization().PermissionCodes, IsPermissionCode: access.IsValidPermissionCode,
+		Tx: tx, Permissions: rbac.Authorization(), Catalog: navigation.PermissionCatalogFunc(access.IsValidPermissionCode),
 	})
 
 	// Block only the final built-in node so both domains have already attempted writes.
@@ -117,7 +119,7 @@ func TestNavigationVisibilityDoesNotGrantOrRevokeAPIAccess(t *testing.T) {
 	ctx := t.Context()
 	rbac := access.NewService(pool, access.ServiceDeps{Tx: app.tx, Cache: mem})
 	menus := navigation.NewService(pool, navigation.ServiceDeps{
-		Tx: app.tx, PermissionCodes: rbac.Authorization().PermissionCodes, IsPermissionCode: access.IsValidPermissionCode,
+		Tx: app.tx, Permissions: rbac.Authorization(), Catalog: navigation.PermissionCatalogFunc(access.IsValidPermissionCode),
 	})
 	userID := uuid.Must(uuid.NewV7())
 	if _, err := pool.Exec(ctx, `INSERT INTO users (id, username, email, password_hash, display_name, status)
@@ -194,4 +196,121 @@ func TestNavigationVisibilityDoesNotGrantOrRevokeAPIAccess(t *testing.T) {
 	}
 	assertMenu(false)
 	get("/api/v1/roles", http.StatusForbidden)
+}
+
+// waitForCondition polls cond until it reports true or the deadline expires. It waits on an
+// observable condition instead of sleeping for a fixed duration, so it stays fast when the
+// condition is already met and fails loudly when it never materializes.
+func waitForCondition(t *testing.T, timeout time.Duration, cond func(ctx context.Context) (bool, error)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		ok, err := cond(ctx)
+		if err != nil {
+			t.Fatalf("wait for condition: %v", err)
+		}
+		if ok {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("condition not satisfied within %s", timeout)
+		case <-ticker.C:
+		}
+	}
+}
+
+// TestStartupCatalogsHoldAdvisoryLockAcrossPhases pins the invariant that the advisory lock taken
+// by access.SyncCatalog is still held while navigation seeds menus. Both phases share the single
+// transaction opened by syncStartupCatalogs, so the lock must outlive the permission phase. If menu
+// seeding were split into its own transaction, the lock would already be free while the menu insert
+// is still blocked, and a concurrent startup could interleave catalog and menu writes.
+func TestStartupCatalogsHoldAdvisoryLockAcrossPhases(t *testing.T) {
+	pool := openCatalogTestPool(t)
+	ctx := t.Context()
+	tx := database.NewTxManager(pool)
+	rbac := access.NewService(pool, access.ServiceDeps{Tx: tx})
+	menus := navigation.NewService(pool, navigation.ServiceDeps{
+		Tx: tx, Permissions: rbac.Authorization(), Catalog: navigation.PermissionCatalogFunc(access.IsValidPermissionCode),
+	})
+
+	blocker, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire blocking connection: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_, _ = blocker.Exec(cleanupCtx, "ROLLBACK")
+		blocker.Release()
+	})
+	if _, err := blocker.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatalf("begin blocking transaction: %v", err)
+	}
+	if _, err := blocker.Exec(ctx, "LOCK TABLE menus IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatalf("lock menus: %v", err)
+	}
+
+	syncCtx, cancelSync := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelSync()
+	syncErr := make(chan error, 1)
+	go func() { syncErr <- syncStartupCatalogs(syncCtx, tx, rbac, menus) }()
+
+	// The menu insert cannot proceed while the table lock is held, so a backend waiting on the
+	// menus relation proves seeding has already reached the navigation phase.
+	var seedPID int32
+	waitForCondition(t, 10*time.Second, func(ctx context.Context) (bool, error) {
+		err := pool.QueryRow(ctx, `
+			SELECT a.pid
+			FROM pg_stat_activity a
+			JOIN pg_locks l ON l.pid = a.pid
+			WHERE a.datname = current_database()
+			  AND l.locktype = 'relation'
+			  AND l.relation = to_regclass('menus')
+			  AND NOT l.granted
+			LIMIT 1`).Scan(&seedPID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+
+	// access.SyncCatalog takes a transaction-scoped advisory lock on
+	// access/service.go:22 catalogSyncAdvisoryLockKey = int64(0x7469616e73687504).
+	// The value is duplicated here on purpose: it is the only observable witness that the lock is
+	// still held, because a transaction lock released at commit leaves no other trace.
+	const catalogLockKey = int64(0x7469616e73687504)
+	var catalogLocked bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_locks
+			WHERE pid = $1
+			  AND locktype = 'advisory'
+			  AND objsubid = 1
+			  AND granted
+			  AND classid::bigint * 4294967296 + objid::bigint = $2
+		)`, seedPID, catalogLockKey).Scan(&catalogLocked); err != nil {
+		t.Fatalf("inspect advisory locks of the seeding backend: %v", err)
+	}
+	if !catalogLocked {
+		t.Fatal("catalog advisory lock released while menu seeding is still blocked; startup phases must share one transaction")
+	}
+
+	if _, err := blocker.Exec(ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("release blocking transaction: %v", err)
+	}
+	if err := <-syncErr; err != nil {
+		t.Fatalf("syncStartupCatalogs() error = %v, want nil once the table lock is released", err)
+	}
+
+	var menuCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM menus`).Scan(&menuCount); err != nil {
+		t.Fatalf("count menus: %v", err)
+	}
+	if want := len(navigation.SystemMenus()); menuCount != want {
+		t.Fatalf("menus seeded = %d, want %d", menuCount, want)
+	}
 }

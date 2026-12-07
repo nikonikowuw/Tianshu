@@ -248,7 +248,8 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 func TestNavigationOwnedSystemMenuLocalesComplete(t *testing.T) {
 	bundle := newTestBundle(t)
 	for _, menu := range SystemMenus() {
-		// Button labels are permission catalog translations checked at app wiring.
+		// Permission button labels are asserted end-to-end in
+		// server/internal/app/navigation_locales_test.go where the assembled bundle is available.
 		if !strings.HasPrefix(menu.TitleKey, "ACCESS_MENU_") {
 			continue
 		}
@@ -261,7 +262,6 @@ func TestNavigationOwnedSystemMenuLocalesComplete(t *testing.T) {
 }
 
 func TestMenuHTTPRoutesContract(t *testing.T) {
-
 	bundle := newTestBundle(t)
 	adminUser, rolesReadOnlyUser, noPermUser := uuid.New(), uuid.New(), uuid.New()
 	permissions := map[uuid.UUID][]string{
@@ -582,8 +582,8 @@ func newSeededTestService(t *testing.T, bundle *i18n.Bundle, grants map[uuid.UUI
 	t.Helper()
 	svc := newServiceWithStore(newFakeStore(), ServiceDeps{
 		Tx: fakeTxRunner{}, I18n: bundle, Log: logger.New("test", "error", io.Discard),
-		PermissionCodes:  func(_ context.Context, id uuid.UUID) ([]string, error) { return grants[id], nil },
-		IsPermissionCode: func(code string) bool { return code == "users:read" },
+		Permissions: permissionReaderFunc(func(_ context.Context, id uuid.UUID) ([]string, error) { return grants[id], nil }),
+		Catalog:     PermissionCatalogFunc(func(code string) bool { return code == "users:read" }),
 	})
 	if err := svc.seedSystemMenus(t.Context()); err != nil {
 		t.Fatalf("seed fake menu store: %v", err)

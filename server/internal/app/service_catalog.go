@@ -15,6 +15,12 @@ func syncStartupCatalogs(ctx context.Context, tx *database.TxManager, rbac *acce
 	if tx == nil {
 		return fmt.Errorf("sync startup catalogs: no transaction manager")
 	}
+	if rbac == nil {
+		return fmt.Errorf("sync startup catalogs: no access service")
+	}
+	if menus == nil {
+		return fmt.Errorf("sync startup catalogs: no navigation service")
+	}
 	return tx.WithinTx(ctx, func(txCtx context.Context) error {
 		if err := rbac.SyncCatalog(txCtx); err != nil {
 			return fmt.Errorf("sync access catalog: %w", err)

@@ -9,6 +9,7 @@ import (
 	"tianshu/internal/modules/access"
 	"tianshu/internal/modules/account"
 	"tianshu/internal/modules/files"
+	"tianshu/internal/modules/navigation"
 	"tianshu/internal/modules/setup"
 	"tianshu/internal/shared/apperr"
 )
@@ -18,6 +19,10 @@ import (
 //   - Every adapter holds its wrapped downstream module capabilities in `svc` or `svc<Name>` fields set
 //     in the composite literal at construction time and never reassigned afterwards
 //     (enforced by TestAppNoAdapterBackfill and TestModuleLayerDAG in arch_test.go).
+
+// Compile-time proof that Layer-1 access satisfies navigation's read-only permission contract.
+// No adapter is needed because the method sets match, and navigation never imports access.
+var _ navigation.PermissionReader = (*access.AuthorizationService)(nil)
 
 // accountAccessAdapter bridges Layer-1 roles and authorization into Layer-2 account.AccessManager
 // with RoleRef DTO translation and 404 -> 422 roleIds validation mapping.

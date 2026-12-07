@@ -111,13 +111,13 @@ func TestNavigationMenusPostgresIntegration(t *testing.T) {
 	grants := []string{"users:read"}
 	svc := NewService(pool, ServiceDeps{
 		Tx: txMgr, I18n: bundle, Log: logger.New("test", "error", io.Discard),
-		PermissionCodes: func(_ context.Context, id uuid.UUID) ([]string, error) {
+		Permissions: permissionReaderFunc(func(_ context.Context, id uuid.UUID) ([]string, error) {
 			if id == menuUserID {
 				return grants, nil
 			}
 			return nil, nil
-		},
-		IsPermissionCode: func(code string) bool { return permCodes[code] },
+		}),
+		Catalog: PermissionCatalogFunc(func(code string) bool { return permCodes[code] }),
 	})
 	if err := svc.SyncSystemMenus(t.Context()); err == nil {
 		t.Fatal("SyncSystemMenus without a transaction unexpectedly succeeded")
