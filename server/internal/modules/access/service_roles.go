@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,8 +33,45 @@ const (
 
 var roleCodePattern = regexp.MustCompile(roleCodeRegexSource)
 
+// RoleService manages role definitions, permission grants and user role assignments.
+type RoleService struct {
+	mutationSupport
+	store                 roleStore
+	i18n                  *i18n.Bundle
+	invalidateAfterCommit func(context.Context, ...uuid.UUID)
+}
+
+func (s *RoleService) syncSystemRoles(ctx context.Context, perms []PermissionDef) error {
+	for _, role := range SystemRoles() {
+		newID, err := uuid.NewV7()
+		if err != nil {
+			return apperr.Internal(fmt.Errorf("generate role uuid: %w", err))
+		}
+		roleID, err := s.store.EnsureSystemRole(ctx, newID, role)
+		if err != nil {
+			return apperr.Internal(fmt.Errorf("ensure system role %s: %w", role.Code, err))
+		}
+		if role.AllPermissions {
+			for _, p := range perms {
+				if err := s.store.GrantRolePermission(ctx, roleID, p.Code); err != nil {
+					return apperr.Internal(fmt.Errorf("grant %s to %s: %w", p.Code, role.Code, err))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func userRoleAdvisoryLockKey(userID uuid.UUID) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("tianshu:user_roles:"))
+	_, _ = h.Write(userID[:])
+	// Force MSB=1 so per-user lock keys live in negative int64 space and never collide with static keys.
+	return int64(h.Sum64() | (uint64(1) << 63))
+}
+
 // ListRoles returns a paginated list of roles with user counts and assigned permission codes.
-func (s *Service) ListRoles(ctx context.Context, filter RoleListFilter) (pagination.Result[Role], error) {
+func (s *RoleService) ListRoles(ctx context.Context, filter RoleListFilter) (pagination.Result[Role], error) {
 	pageParams := pagination.Normalize(filter.Pagination.Page, filter.Pagination.PageSize)
 	q := strings.TrimSpace(filter.Q)
 	if !query.IsValidText(q) {
@@ -73,7 +111,7 @@ func (s *Service) ListRoles(ctx context.Context, filter RoleListFilter) (paginat
 }
 
 // GetRole returns a single role with its counts and assigned permission codes.
-func (s *Service) GetRole(ctx context.Context, id uuid.UUID) (Role, error) {
+func (s *RoleService) GetRole(ctx context.Context, id uuid.UUID) (Role, error) {
 	role, err := s.store.GetRoleByID(ctx, id)
 	if errors.Is(err, errRoleNotFound) {
 		return Role{}, roleNotFoundError()
@@ -92,7 +130,7 @@ func (s *Service) GetRole(ctx context.Context, id uuid.UUID) (Role, error) {
 }
 
 // CreateRole creates a custom role with validated permission codes and writes an audit record.
-func (s *Service) CreateRole(ctx context.Context, input CreateRoleInput) (Role, error) {
+func (s *RoleService) CreateRole(ctx context.Context, input CreateRoleInput) (Role, error) {
 	code := strings.ToLower(strings.TrimSpace(input.Code))
 	name := strings.TrimSpace(input.Name)
 	desc := strings.TrimSpace(input.Description)
@@ -133,7 +171,7 @@ func (s *Service) CreateRole(ctx context.Context, input CreateRoleInput) (Role, 
 	}
 
 	var created Role
-	err = s.withinTx(ctx, func(txCtx context.Context) error {
+	err = withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		role, createErr := s.store.CreateRole(txCtx, createRoleRecord{
 			ID:          roleID,
 			Code:        code,
@@ -175,7 +213,7 @@ func (s *Service) CreateRole(ctx context.Context, input CreateRoleInput) (Role, 
 }
 
 // UpdateRole updates a custom role's metadata and/or permission set, invalidating affected user caches after commit.
-func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, error) {
+func (s *RoleService) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, error) {
 	var fieldErrs []apperr.FieldError
 	var nextName *string
 	if input.Name != nil {
@@ -222,7 +260,7 @@ func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, 
 	}
 
 	var updated Role
-	err := s.withinTx(ctx, func(txCtx context.Context) error {
+	err := withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		existing, lockErr := s.store.GetRoleByIDForUpdate(txCtx, input.RoleID)
 		if errors.Is(lockErr, errRoleNotFound) {
 			return roleNotFoundError()
@@ -276,7 +314,7 @@ func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, 
 				return apperr.Internal(fmt.Errorf("list affected users for role %s: %w", existing.ID, usersErr))
 			}
 			if len(affectedUsers) > 0 {
-				s.scheduleCacheInvalidate(txCtx, affectedUsers...)
+				s.invalidateAfterCommit(txCtx, affectedUsers...)
 			}
 		} else {
 			permMap, permErr := s.store.ListPermissionCodesByRoleIDs(txCtx, []uuid.UUID{existing.ID})
@@ -313,8 +351,8 @@ func (s *Service) UpdateRole(ctx context.Context, input UpdateRoleInput) (Role, 
 }
 
 // DeleteRole removes a custom role inside a transaction after row-locking and verifying it has no assigned users.
-func (s *Service) DeleteRole(ctx context.Context, input DeleteRoleInput) error {
-	return s.withinTx(ctx, func(txCtx context.Context) error {
+func (s *RoleService) DeleteRole(ctx context.Context, input DeleteRoleInput) error {
+	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		existing, lockErr := s.store.GetRoleByIDForUpdate(txCtx, input.RoleID)
 		if errors.Is(lockErr, errRoleNotFound) {
 			return roleNotFoundError()
@@ -346,8 +384,8 @@ func (s *Service) DeleteRole(ctx context.Context, input DeleteRoleInput) error {
 }
 
 // AssignRoleByCode assigns a role to userID and schedules cache invalidation after transaction commit.
-func (s *Service) AssignRoleByCode(ctx context.Context, userID uuid.UUID, roleCode string) error {
-	return s.withinTx(ctx, func(txCtx context.Context) error {
+func (s *RoleService) AssignRoleByCode(ctx context.Context, userID uuid.UUID, roleCode string) error {
+	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, userRoleAdvisoryLockKey(userID)); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
@@ -369,13 +407,13 @@ func (s *Service) AssignRoleByCode(ctx context.Context, userID uuid.UUID, roleCo
 		}
 
 		// Register invalidation hook so nested callers only evict cache once the outermost tx commits.
-		s.scheduleCacheInvalidate(txCtx, userID)
+		s.invalidateAfterCommit(txCtx, userID)
 		return nil
 	})
 }
 
 // ListRoleOptions returns all roles in lightweight form for dropdowns and filters.
-func (s *Service) ListRoleOptions(ctx context.Context) ([]RoleRef, error) {
+func (s *RoleService) ListRoleOptions(ctx context.Context) ([]RoleRef, error) {
 	refs, err := s.store.ListRoleOptions(ctx)
 	if err != nil {
 		return nil, apperr.Internal(fmt.Errorf("list role options: %w", err))
@@ -384,7 +422,7 @@ func (s *Service) ListRoleOptions(ctx context.Context) ([]RoleRef, error) {
 }
 
 // ResolveRoles returns matching RoleRefs for the provided role IDs (missing IDs are omitted).
-func (s *Service) ResolveRoles(ctx context.Context, ids []uuid.UUID) ([]RoleRef, error) {
+func (s *RoleService) ResolveRoles(ctx context.Context, ids []uuid.UUID) ([]RoleRef, error) {
 	if len(ids) == 0 {
 		return make([]RoleRef, 0), nil
 	}
@@ -396,7 +434,7 @@ func (s *Service) ResolveRoles(ctx context.Context, ids []uuid.UUID) ([]RoleRef,
 }
 
 // ListRolesByUserIDs returns role summaries grouped by user ID.
-func (s *Service) ListRolesByUserIDs(ctx context.Context, userIDs []uuid.UUID) (map[uuid.UUID][]RoleRef, error) {
+func (s *RoleService) ListRolesByUserIDs(ctx context.Context, userIDs []uuid.UUID) (map[uuid.UUID][]RoleRef, error) {
 	if len(userIDs) == 0 {
 		return make(map[uuid.UUID][]RoleRef), nil
 	}
@@ -408,7 +446,7 @@ func (s *Service) ListRolesByUserIDs(ctx context.Context, userIDs []uuid.UUID) (
 }
 
 // ListUserIDsByRoleIDs returns distinct user IDs holding any of the given role IDs.
-func (s *Service) ListUserIDsByRoleIDs(ctx context.Context, roleIDs []uuid.UUID) ([]uuid.UUID, error) {
+func (s *RoleService) ListUserIDsByRoleIDs(ctx context.Context, roleIDs []uuid.UUID) ([]uuid.UUID, error) {
 	if len(roleIDs) == 0 {
 		return make([]uuid.UUID, 0), nil
 	}
@@ -420,7 +458,7 @@ func (s *Service) ListUserIDsByRoleIDs(ctx context.Context, roleIDs []uuid.UUID)
 }
 
 // ListUserIDsByRoleCode returns user IDs holding the specified role code.
-func (s *Service) ListUserIDsByRoleCode(ctx context.Context, code string) ([]uuid.UUID, error) {
+func (s *RoleService) ListUserIDsByRoleCode(ctx context.Context, code string) ([]uuid.UUID, error) {
 	ids, err := s.store.ListUserIDsByRoleCode(ctx, code)
 	if err != nil {
 		return nil, apperr.Internal(fmt.Errorf("list user ids by role code %s: %w", code, err))
@@ -429,9 +467,9 @@ func (s *Service) ListUserIDsByRoleCode(ctx context.Context, code string) ([]uui
 }
 
 // ReplaceUserRoles replaces all role assignments for userID and invalidates the user's permission cache after commit.
-func (s *Service) ReplaceUserRoles(ctx context.Context, userID uuid.UUID, roleIDs []uuid.UUID) error {
+func (s *RoleService) ReplaceUserRoles(ctx context.Context, userID uuid.UUID, roleIDs []uuid.UUID) error {
 	uniqueRoleIDs := query.DedupeUUIDs(roleIDs)
-	return s.withinTx(ctx, func(txCtx context.Context) error {
+	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, userRoleAdvisoryLockKey(userID)); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
@@ -449,12 +487,12 @@ func (s *Service) ReplaceUserRoles(ctx context.Context, userID uuid.UUID, roleID
 				return apperr.Internal(fmt.Errorf("assign role %s to user %s: %w", roleID, userID, err))
 			}
 		}
-		s.scheduleCacheInvalidate(txCtx, userID)
+		s.invalidateAfterCommit(txCtx, userID)
 		return nil
 	})
 }
 
-func (s *Service) attachRolePermissions(ctx context.Context, roles []Role) error {
+func (s *RoleService) attachRolePermissions(ctx context.Context, roles []Role) error {
 	if len(roles) == 0 {
 		return nil
 	}
@@ -474,7 +512,7 @@ func (s *Service) attachRolePermissions(ctx context.Context, roles []Role) error
 	return nil
 }
 
-func (s *Service) matchSystemRoleCodes(q string) []string {
+func (s *RoleService) matchSystemRoleCodes(q string) []string {
 	if q == "" || s.i18n == nil {
 		return make([]string, 0)
 	}
@@ -497,7 +535,7 @@ func (s *Service) matchSystemRoleCodes(q string) []string {
 	return matched
 }
 
-func (s *Service) resolveSystemRoleSortName(ctx context.Context) string {
+func (s *RoleService) resolveSystemRoleSortName(ctx context.Context) string {
 	if s.i18n == nil {
 		return RoleCodeSuperAdmin
 	}

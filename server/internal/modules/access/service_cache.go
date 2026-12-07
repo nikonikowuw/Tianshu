@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -25,25 +26,37 @@ const (
 	cacheDeleteChunkSize   = 500
 )
 
+// AuthorizationService exposes effective roles and permissions without grant mutations.
+type AuthorizationService struct {
+	store authorizationStore
+	cache *userAccessCache
+}
+
+// Both capabilities share cache versioning without roles depending on authorization reads.
+type userAccessCache struct {
+	backend cache.Cache
+	log     *slog.Logger
+}
+
 // GetUserAccess returns the current roles and permissions for userID using read-through caching.
 //
 // Stale write-back is prevented with a per-user version counter shared through cache.Cache, so the
 // guarantee holds across instances on the redis driver: the version is read before loading from the
 // database and the result is stored only if no invalidation bumped the version in between.
-func (s *Service) GetUserAccess(ctx context.Context, userID uuid.UUID) (UserAccess, error) {
+func (s *AuthorizationService) GetUserAccess(ctx context.Context, userID uuid.UUID) (UserAccess, error) {
 	key := userCacheKey(userID)
-	useCache := s.cache != nil && !database.InTx(ctx)
+	useCache := s.cache.backend != nil && !database.InTx(ctx)
 	if useCache {
 		// The read is version-checked: an entry stamped with an older version is a miss even if the
 		// invalidation's delete failed, so revocations apply immediately once the bump succeeded.
-		raw, err := s.cache.GetIfCounter(ctx, userCacheVersionKey(userID), key)
+		raw, err := s.cache.backend.GetIfCounter(ctx, userCacheVersionKey(userID), key)
 		if err == nil {
 			var cached UserAccess
 			if unmarshalErr := json.Unmarshal(raw, &cached); unmarshalErr == nil {
 				return ensureNonNilSlices(cached), nil
 			}
 		} else if !errors.Is(err, cache.ErrNotFound) {
-			s.log.Warn("access cache get failed, falling back to database", "user_id", userID, "error", err)
+			s.cache.log.Warn("access cache get failed, falling back to database", "user_id", userID, "error", err)
 		}
 	}
 
@@ -52,9 +65,9 @@ func (s *Service) GetUserAccess(ctx context.Context, userID uuid.UUID) (UserAcce
 		versionErr error
 	)
 	if useCache {
-		version, versionErr = s.cache.Counter(ctx, userCacheVersionKey(userID))
+		version, versionErr = s.cache.backend.Counter(ctx, userCacheVersionKey(userID))
 		if versionErr != nil {
-			s.log.Warn("access cache version read failed; skipping write-back", "user_id", userID, "error", versionErr)
+			s.cache.log.Warn("access cache version read failed; skipping write-back", "user_id", userID, "error", versionErr)
 		}
 	}
 
@@ -66,10 +79,10 @@ func (s *Service) GetUserAccess(ctx context.Context, userID uuid.UUID) (UserAcce
 
 	if useCache && versionErr == nil {
 		if encoded, marshalErr := json.Marshal(result); marshalErr == nil {
-			if _, setErr := s.cache.SetIfCounter(
+			if _, setErr := s.cache.backend.SetIfCounter(
 				ctx, userCacheVersionKey(userID), version.Value, key, encoded, userAccessCacheTTL,
 			); setErr != nil {
-				s.log.Warn("access cache set failed", "user_id", userID, "error", setErr)
+				s.cache.log.Warn("access cache set failed", "user_id", userID, "error", setErr)
 			}
 		}
 	}
@@ -77,7 +90,7 @@ func (s *Service) GetUserAccess(ctx context.Context, userID uuid.UUID) (UserAcce
 }
 
 // HasPermission reports whether userID currently holds permissionCode.
-func (s *Service) HasPermission(ctx context.Context, userID uuid.UUID, permissionCode string) (bool, error) {
+func (s *AuthorizationService) HasPermission(ctx context.Context, userID uuid.UUID, permissionCode string) (bool, error) {
 	ua, err := s.GetUserAccess(ctx, userID)
 	if err != nil {
 		return false, err
@@ -87,7 +100,7 @@ func (s *Service) HasPermission(ctx context.Context, userID uuid.UUID, permissio
 
 // scheduleCacheInvalidate defers permission cache eviction until after the enclosing transaction commits,
 // bounding cache operations with a short timeout so remote backends cannot stall HTTP responses.
-func (s *Service) scheduleCacheInvalidate(txCtx context.Context, userIDs ...uuid.UUID) {
+func (s *userAccessCache) scheduleCacheInvalidate(txCtx context.Context, userIDs ...uuid.UUID) {
 	if len(userIDs) == 0 {
 		return
 	}
@@ -95,15 +108,15 @@ func (s *Service) scheduleCacheInvalidate(txCtx context.Context, userIDs ...uuid
 	database.AfterCommit(txCtx, func() {
 		invCtx, cancel := context.WithTimeout(context.WithoutCancel(txCtx), cacheInvalidateTimeout)
 		defer cancel()
-		s.InvalidateUserCache(invCtx, idsCopy...)
+		s.invalidateUserCache(invCtx, idsCopy...)
 	})
 }
 
-// InvalidateUserCache removes cached roles and permissions for the provided user IDs.
+// invalidateUserCache removes cached roles and permissions for the provided user IDs.
 // Bumping the per-user version is what invalidates (reads and write-backs are version-checked);
 // deleting the entries afterwards only reclaims space. Both run as batched round trips.
-func (s *Service) InvalidateUserCache(ctx context.Context, userIDs ...uuid.UUID) {
-	if s.cache == nil || len(userIDs) == 0 {
+func (s *userAccessCache) invalidateUserCache(ctx context.Context, userIDs ...uuid.UUID) {
+	if s.backend == nil || len(userIDs) == 0 {
 		return
 	}
 	versionKeys := make([]string, 0, len(userIDs))
@@ -119,13 +132,13 @@ func (s *Service) InvalidateUserCache(ctx context.Context, userIDs ...uuid.UUID)
 		return
 	}
 
-	bumpErr := s.cache.IncrMany(ctx, versionKeys, userAccessVersionTTL)
+	bumpErr := s.backend.IncrMany(ctx, versionKeys, userAccessVersionTTL)
 	if bumpErr != nil {
 		s.log.Warn("access cache version bump failed; falling back to delete", "count", len(keys), "error", bumpErr)
 	}
 	for start := 0; start < len(keys); start += cacheDeleteChunkSize {
 		end := min(start+cacheDeleteChunkSize, len(keys))
-		if err := s.cache.Delete(ctx, keys[start:end]...); err != nil {
+		if err := s.backend.Delete(ctx, keys[start:end]...); err != nil {
 			if bumpErr != nil {
 				// Neither invalidation path succeeded: revoked permissions may be served until the
 				// entry TTL (userAccessCacheTTL) expires.

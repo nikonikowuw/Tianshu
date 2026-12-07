@@ -41,7 +41,7 @@ func TestRequirePermissionMiddleware(t *testing.T) {
 
 	adminID := uuid.Must(uuid.NewV7())
 	viewerID := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), adminID, RoleCodeSuperAdmin); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), adminID, RoleCodeSuperAdmin); err != nil {
 		t.Fatalf("AssignRoleByCode() error = %v", err)
 	}
 
@@ -71,13 +71,13 @@ func TestRequirePermissionMiddleware(t *testing.T) {
 		}
 	}
 
-	engine.GET("/anon", RequirePermission(svc, PermUsersDelete), func(c *gin.Context) {
+	engine.GET("/anon", RequirePermission(svc.Authorization(), PermUsersDelete), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
-	engine.GET("/forbidden", attachUser(viewerID), RequirePermission(svc, PermUsersDelete), func(c *gin.Context) {
+	engine.GET("/forbidden", attachUser(viewerID), RequirePermission(svc.Authorization(), PermUsersDelete), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
-	engine.GET("/allowed", attachUser(adminID), RequirePermission(svc, PermUsersDelete), func(c *gin.Context) {
+	engine.GET("/allowed", attachUser(adminID), RequirePermission(svc.Authorization(), PermUsersDelete), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 
@@ -117,7 +117,7 @@ func TestRequireAnyPermissionMiddleware(t *testing.T) {
 		t.Fatalf("SyncCatalog() error = %v", err)
 	}
 
-	usersReaderRole, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	usersReaderRole, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "users_reader",
 		Name:        "Users Reader",
 		Permissions: []string{PermUsersRead},
@@ -125,7 +125,7 @@ func TestRequireAnyPermissionMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole(users_reader) error = %v", err)
 	}
-	rolesReaderRole, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	rolesReaderRole, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "roles_reader",
 		Name:        "Roles Reader",
 		Permissions: []string{PermRolesRead},
@@ -137,10 +137,10 @@ func TestRequireAnyPermissionMiddleware(t *testing.T) {
 	usersReaderID := uuid.Must(uuid.NewV7())
 	rolesReaderID := uuid.Must(uuid.NewV7())
 	noPermID := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), usersReaderID, usersReaderRole.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), usersReaderID, usersReaderRole.Code); err != nil {
 		t.Fatalf("AssignRoleByCode(usersReader) error = %v", err)
 	}
-	if err := svc.AssignRoleByCode(t.Context(), rolesReaderID, rolesReaderRole.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), rolesReaderID, rolesReaderRole.Code); err != nil {
 		t.Fatalf("AssignRoleByCode(rolesReader) error = %v", err)
 	}
 
@@ -169,7 +169,7 @@ func TestRequireAnyPermissionMiddleware(t *testing.T) {
 		}
 	}
 
-	guard := RequireAnyPermission(svc, PermUsersRead, PermRolesRead)
+	guard := RequireAnyPermission(svc.Authorization(), PermUsersRead, PermRolesRead)
 	engine.GET("/anon", guard, func(c *gin.Context) { c.Status(http.StatusOK) })
 	engine.GET("/none", attachUser(noPermID), guard, func(c *gin.Context) { c.Status(http.StatusOK) })
 	engine.GET("/first", attachUser(usersReaderID), guard, func(c *gin.Context) { c.Status(http.StatusOK) })

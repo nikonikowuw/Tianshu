@@ -12,28 +12,30 @@ import (
 	"tianshu/internal/shared/authctx"
 )
 
-// Handler exposes HTTP endpoints for the permission catalog and role CRUD.
+// Handler exposes HTTP endpoints for permissions, roles and menus.
 type Handler struct {
-	service *Service
-	i18n    *i18n.Bundle
+	roles *RoleService
+	menus *MenuService
+	i18n  *i18n.Bundle
 }
 
-// NewHandler creates an access Handler backed by service and i18n bundle.
-func NewHandler(service *Service, bundle *i18n.Bundle) *Handler {
+// NewHandler creates an access Handler from the role and menu capabilities.
+func NewHandler(roles *RoleService, menus *MenuService, bundle *i18n.Bundle) *Handler {
 	return &Handler{
-		service: service,
-		i18n:    bundle,
+		roles: roles,
+		menus: menus,
+		i18n:  bundle,
 	}
 }
 
 func (h *Handler) listPermissions(c *gin.Context) {
 	locale := i18n.LocaleFromContext(c.Request.Context())
-	groups := h.service.ListPermissionGroups()
+	groups := PermissionGroups()
 	c.JSON(http.StatusOK, toListPermissionsResponse(groups, locale, h.i18n))
 }
 
 func (h *Handler) listRoleOptions(c *gin.Context) {
-	refs, err := h.service.ListRoleOptions(c.Request.Context())
+	refs, err := h.roles.ListRoleOptions(c.Request.Context())
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -50,7 +52,7 @@ func (h *Handler) listRoles(c *gin.Context) {
 		return
 	}
 
-	result, err := h.service.ListRoles(c.Request.Context(), filter)
+	result, err := h.roles.ListRoles(c.Request.Context(), filter)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -67,7 +69,7 @@ func (h *Handler) getRole(c *gin.Context) {
 		return
 	}
 
-	role, err := h.service.GetRole(c.Request.Context(), roleID)
+	role, err := h.roles.GetRole(c.Request.Context(), roleID)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -85,7 +87,7 @@ func (h *Handler) createRole(c *gin.Context) {
 	}
 
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	role, err := h.service.CreateRole(c.Request.Context(), CreateRoleInput{
+	role, err := h.roles.CreateRole(c.Request.Context(), CreateRoleInput{
 		Code:          req.Code,
 		Name:          req.Name,
 		Description:   req.Description,
@@ -117,7 +119,7 @@ func (h *Handler) updateRole(c *gin.Context) {
 	}
 
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	role, err := h.service.UpdateRole(c.Request.Context(), UpdateRoleInput{
+	role, err := h.roles.UpdateRole(c.Request.Context(), UpdateRoleInput{
 		RoleID:        roleID,
 		Name:          req.Name,
 		Description:   req.Description,
@@ -143,7 +145,7 @@ func (h *Handler) deleteRole(c *gin.Context) {
 	}
 
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	if err := h.service.DeleteRole(c.Request.Context(), DeleteRoleInput{
+	if err := h.roles.DeleteRole(c.Request.Context(), DeleteRoleInput{
 		RoleID:        roleID,
 		ActorID:       actorID,
 		ActorUsername: actorUsername,
@@ -157,7 +159,7 @@ func (h *Handler) deleteRole(c *gin.Context) {
 }
 
 func (h *Handler) listMenuTree(c *gin.Context) {
-	items, err := h.service.ListMenuTree(c.Request.Context())
+	items, err := h.menus.ListMenuTree(c.Request.Context())
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -172,7 +174,7 @@ func (h *Handler) listUserMenus(c *gin.Context) {
 		_ = c.Error(apperr.Unauthorized(apperr.CodeUnauthorized))
 		return
 	}
-	items, err := h.service.ListUserMenuTree(c.Request.Context(), identity.UserID)
+	items, err := h.menus.ListUserMenuTree(c.Request.Context(), identity.UserID)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -202,7 +204,7 @@ func (h *Handler) createMenu(c *gin.Context) {
 	}
 
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	menu, err := h.service.CreateMenu(c.Request.Context(), CreateMenuInput{
+	menu, err := h.menus.CreateMenu(c.Request.Context(), CreateMenuInput{
 		ParentID:       parentID,
 		Type:           req.Type,
 		Code:           req.Code,
@@ -255,7 +257,7 @@ func (h *Handler) updateMenu(c *gin.Context) {
 	}
 
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	menu, err := h.service.UpdateMenu(c.Request.Context(), UpdateMenuInput{
+	menu, err := h.menus.UpdateMenu(c.Request.Context(), UpdateMenuInput{
 		MenuID:         menuID,
 		ParentID:       parentID,
 		ClearParent:    clearParent,
@@ -292,7 +294,7 @@ func (h *Handler) reorderMenus(c *gin.Context) {
 		return
 	}
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	tree, err := h.service.ReorderMenus(c.Request.Context(), ReorderMenusInput{
+	tree, err := h.menus.ReorderMenus(c.Request.Context(), ReorderMenusInput{
 		Items:         items,
 		ActorID:       actorID,
 		ActorUsername: actorUsername,
@@ -313,7 +315,7 @@ func (h *Handler) deleteMenu(c *gin.Context) {
 		return
 	}
 	actorID, actorUsername, meta := extractActorAndMeta(c)
-	if err := h.service.DeleteMenu(c.Request.Context(), DeleteMenuInput{
+	if err := h.menus.DeleteMenu(c.Request.Context(), DeleteMenuInput{
 		MenuID:        menuID,
 		ActorID:       actorID,
 		ActorUsername: actorUsername,

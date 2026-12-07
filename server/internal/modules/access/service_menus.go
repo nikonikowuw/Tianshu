@@ -31,7 +31,16 @@ const (
 	maxMenuIconLen    = 64
 )
 
-func (s *Service) syncSystemMenus(ctx context.Context) error {
+// MenuService manages menus and reads effective permissions to filter user navigation.
+type MenuService struct {
+	mutationSupport
+	store         menuStore
+	getUserAccess func(context.Context, uuid.UUID) (UserAccess, error)
+	i18n          *i18n.Bundle
+	log           *slog.Logger
+}
+
+func (s *MenuService) syncSystemMenus(ctx context.Context) error {
 	idByCode := make(map[string]uuid.UUID)
 	for _, def := range SystemMenus() {
 		newID, err := uuid.NewV7()
@@ -54,7 +63,7 @@ func (s *Service) syncSystemMenus(ctx context.Context) error {
 }
 
 // ListMenuTree returns the full administrative menu tree sorted by sortOrder and createdAt.
-func (s *Service) ListMenuTree(ctx context.Context) ([]Menu, error) {
+func (s *MenuService) ListMenuTree(ctx context.Context) ([]Menu, error) {
 	items, err := s.store.ListMenus(ctx)
 	if err != nil {
 		return nil, apperr.Internal(fmt.Errorf("list menus: %w", err))
@@ -63,8 +72,8 @@ func (s *Service) ListMenuTree(ctx context.Context) ([]Menu, error) {
 }
 
 // ListUserMenuTree returns the active, visible navigation tree filtered by userID's permissions.
-func (s *Service) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([]Menu, error) {
-	ua, err := s.GetUserAccess(ctx, userID)
+func (s *MenuService) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([]Menu, error) {
+	ua, err := s.getUserAccess(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +91,7 @@ func (s *Service) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([]Men
 }
 
 // CreateMenu creates a custom directory, menu, or button node and writes an audit record.
-func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, error) {
+func (s *MenuService) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, error) {
 	code := strings.ToLower(strings.TrimSpace(input.Code))
 	title := strings.TrimSpace(input.Title)
 	path := strings.TrimSpace(input.Path)
@@ -130,7 +139,7 @@ func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, 
 	}
 
 	var created Menu
-	err = s.withinTx(ctx, func(txCtx context.Context) error {
+	err = withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, menuTreeAdvisoryLockKey); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
@@ -189,7 +198,7 @@ func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, 
 }
 
 // UpdateMenu updates a menu node's metadata, parent, sort order, visibility, or status.
-func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, error) {
+func (s *MenuService) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, error) {
 	var fieldErrs []apperr.FieldError
 	if input.Type != nil && !isValidMenuType(*input.Type) {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "type", Message: ErrCodeInvalidMenuType})
@@ -226,7 +235,7 @@ func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, 
 	}
 
 	var updated Menu
-	err := s.withinTx(ctx, func(txCtx context.Context) error {
+	err := withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, menuTreeAdvisoryLockKey); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
@@ -385,13 +394,13 @@ func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, 
 }
 
 // ReorderMenus batch-updates parent_id and sort_order for menu nodes inside one transaction.
-func (s *Service) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]Menu, error) {
+func (s *MenuService) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]Menu, error) {
 	if len(input.Items) == 0 {
 		return s.ListMenuTree(ctx)
 	}
 
 	var result []Menu
-	err := s.withinTx(ctx, func(txCtx context.Context) error {
+	err := withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, menuTreeAdvisoryLockKey); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
@@ -463,8 +472,8 @@ func (s *Service) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]
 }
 
 // DeleteMenu deletes a custom leaf menu node after checking system immutability and child count.
-func (s *Service) DeleteMenu(ctx context.Context, input DeleteMenuInput) error {
-	return s.withinTx(ctx, func(txCtx context.Context) error {
+func (s *MenuService) DeleteMenu(ctx context.Context, input DeleteMenuInput) error {
+	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, menuTreeAdvisoryLockKey); lockErr != nil {
 			return apperr.Internal(lockErr)
 		}
@@ -497,7 +506,7 @@ func (s *Service) DeleteMenu(ctx context.Context, input DeleteMenuInput) error {
 	})
 }
 
-func (s *Service) matchesDefaultMenuTitle(titleKey, candidate string) bool {
+func (s *MenuService) matchesDefaultMenuTitle(titleKey, candidate string) bool {
 	if s.i18n == nil || titleKey == "" {
 		return false
 	}

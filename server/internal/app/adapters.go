@@ -15,23 +15,24 @@ import (
 
 // Adapter convention:
 //   - Only define an adapter when cross-module DTO translation or error-semantic mapping is needed.
-//   - Every adapter holds its wrapped downstream module service in a field named `svc` that is set
+//   - Every adapter holds its wrapped downstream module capabilities in `svc` or `svc<Name>` fields set
 //     in the composite literal at construction time and never reassigned afterwards
 //     (enforced by TestAppNoAdapterBackfill and TestModuleLayerDAG in arch_test.go).
 
-// accountAccessAdapter bridges Layer-1 access.Service into Layer-2 account.AccessManager
+// accountAccessAdapter bridges Layer-1 roles and authorization into Layer-2 account.AccessManager
 // with RoleRef DTO translation and 404 -> 422 roleIds validation mapping.
 type accountAccessAdapter struct {
-	svc *access.Service
+	svc     *access.RoleService
+	svcAuth *access.AuthorizationService
 }
 
 var _ account.AccessManager = (*accountAccessAdapter)(nil)
 
 func (a *accountAccessAdapter) GetUserAccess(ctx context.Context, userID uuid.UUID) (account.UserAccess, error) {
-	if a.svc == nil {
+	if a.svcAuth == nil {
 		return account.UserAccess{}, apperr.Internal(errors.New("account access adapter: access service not initialized"))
 	}
-	ua, err := a.svc.GetUserAccess(ctx, userID)
+	ua, err := a.svcAuth.GetUserAccess(ctx, userID)
 	if err != nil {
 		return account.UserAccess{}, err
 	}

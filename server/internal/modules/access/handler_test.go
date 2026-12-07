@@ -48,10 +48,10 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 	usersReadUser := uuid.Must(uuid.NewV7())
 	noPermUser := uuid.Must(uuid.NewV7())
 
-	if err := svc.AssignRoleByCode(t.Context(), adminUser, RoleCodeSuperAdmin); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), adminUser, RoleCodeSuperAdmin); err != nil {
 		t.Fatalf("AssignRoleByCode(admin) error = %v", err)
 	}
-	viewerRole, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	viewerRole, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "role_viewer",
 		Name:        "Role Viewer",
 		Permissions: []string{PermRolesRead},
@@ -59,10 +59,10 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole(role_viewer) error = %v", err)
 	}
-	if err := svc.AssignRoleByCode(t.Context(), readOnlyUser, viewerRole.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), readOnlyUser, viewerRole.Code); err != nil {
 		t.Fatalf("AssignRoleByCode(viewer) error = %v", err)
 	}
-	usersViewerRole, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	usersViewerRole, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "user_viewer",
 		Name:        "User Viewer",
 		Permissions: []string{PermUsersRead},
@@ -70,7 +70,7 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole(user_viewer) error = %v", err)
 	}
-	if err := svc.AssignRoleByCode(t.Context(), usersReadUser, usersViewerRole.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), usersReadUser, usersViewerRole.Code); err != nil {
 		t.Fatalf("AssignRoleByCode(user_viewer) error = %v", err)
 	}
 
@@ -103,16 +103,16 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 
 	var activeCallerErr error
 	api := engine.Group("/api/v1", mockAuth)
-	NewHandler(svc, bundle).RegisterRoutes(api, RoutePermissions{
-		RequireRead:       RequirePermission(svc, PermRolesRead),
-		RequireOptions:    RequireAnyPermission(svc, PermUsersRead, PermRolesRead),
-		RequireCreate:     RequirePermission(svc, PermRolesCreate),
-		RequireUpdate:     RequirePermission(svc, PermRolesUpdate),
-		RequireDelete:     RequirePermission(svc, PermRolesDelete),
-		RequireMenuRead:   RequireAnyPermission(svc, PermMenusRead, PermRolesRead),
-		RequireMenuCreate: RequirePermission(svc, PermMenusCreate),
-		RequireMenuUpdate: RequirePermission(svc, PermMenusUpdate),
-		RequireMenuDelete: RequirePermission(svc, PermMenusDelete),
+	NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(api, RoutePermissions{
+		RequireRead:       RequirePermission(svc.Authorization(), PermRolesRead),
+		RequireOptions:    RequireAnyPermission(svc.Authorization(), PermUsersRead, PermRolesRead),
+		RequireCreate:     RequirePermission(svc.Authorization(), PermRolesCreate),
+		RequireUpdate:     RequirePermission(svc.Authorization(), PermRolesUpdate),
+		RequireDelete:     RequirePermission(svc.Authorization(), PermRolesDelete),
+		RequireMenuRead:   RequireAnyPermission(svc.Authorization(), PermMenusRead, PermRolesRead),
+		RequireMenuCreate: RequirePermission(svc.Authorization(), PermMenusCreate),
+		RequireMenuUpdate: RequirePermission(svc.Authorization(), PermMenusUpdate),
+		RequireMenuDelete: RequirePermission(svc.Authorization(), PermMenusDelete),
 		RequireActiveCaller: func(c *gin.Context) {
 			if activeCallerErr != nil {
 				_ = c.Error(activeCallerErr)
@@ -397,7 +397,7 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewEngine() error = %v", err)
 		}
-		NewHandler(svc, bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{})
+		NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{})
 
 		for _, tc := range []struct {
 			method string
@@ -422,7 +422,7 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 			t.Fatalf("NewEngine() error = %v", err)
 		}
 		allowPerm := func(c *gin.Context) { c.Next() }
-		NewHandler(svc, bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{
+		NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{
 			RequireRead:       allowPerm,
 			RequireOptions:    allowPerm,
 			RequireCreate:     allowPerm,

@@ -123,7 +123,7 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 		t.Fatalf("seed users: %v", err)
 	}
 
-	role, err := svc.CreateRole(t.Context(), access.CreateRoleInput{
+	role, err := svc.Roles().CreateRole(t.Context(), access.CreateRoleInput{
 		Code:        "qa_operator",
 		Name:        "QA Operator",
 		Description: "Can view users and audit logs",
@@ -138,7 +138,7 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	}
 
 	// Unique constraint on roles.code must map to ROLES_CODE_CONFLICT.
-	_, err = svc.CreateRole(t.Context(), access.CreateRoleInput{
+	_, err = svc.Roles().CreateRole(t.Context(), access.CreateRoleInput{
 		Code: "qa_operator",
 		Name: "Duplicate QA",
 	})
@@ -147,10 +147,10 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	}
 
 	// Assign role to user and warm permission cache.
-	if err := svc.AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
 		t.Fatalf("AssignRoleByCode() error = %v", err)
 	}
-	canDelete, err := svc.HasPermission(t.Context(), userID, access.PermUsersDelete)
+	canDelete, err := svc.Authorization().HasPermission(t.Context(), userID, access.PermUsersDelete)
 	if err != nil || canDelete {
 		t.Fatalf("before update HasPermission(users:delete) = %v, err = %v", canDelete, err)
 	}
@@ -159,11 +159,15 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	abortErr := errors.New("abort outer tx")
 	rbPerms := []string{access.PermUsersRead, access.PermUsersDelete}
 	err = txMgr.WithinTx(t.Context(), func(txCtx context.Context) error {
-		if _, uErr := svc.UpdateRole(txCtx, access.UpdateRoleInput{
+		if _, uErr := svc.Roles().UpdateRole(txCtx, access.UpdateRoleInput{
 			RoleID:      role.ID,
 			Permissions: &rbPerms,
 		}); uErr != nil {
 			return uErr
+		}
+		allowed, accessErr := svc.Authorization().HasPermission(txCtx, userID, access.PermUsersDelete)
+		if accessErr != nil || !allowed {
+			return errors.New("authorization in the transaction did not see the pending grant")
 		}
 		return abortErr
 	})
@@ -173,15 +177,20 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	if _, getErr := mem.Get(t.Context(), "access:user:"+userID.String()); getErr != nil {
 		t.Fatalf("cache was evicted despite transaction rollback: %v", getErr)
 	}
-	canDelete, err = svc.HasPermission(t.Context(), userID, access.PermUsersDelete)
+	canDelete, err = svc.Authorization().HasPermission(t.Context(), userID, access.PermUsersDelete)
 	if err != nil || canDelete {
 		t.Fatalf("after rollback HasPermission(users:delete) = %v, err = %v; want false", canDelete, err)
+	}
+
+	persisted, err := svc.Roles().GetRole(t.Context(), role.ID)
+	if err != nil || !slices.Equal(persisted.Permissions, role.Permissions) {
+		t.Fatalf("stored grants after rollback = %v, err = %v; want %v", persisted.Permissions, err, role.Permissions)
 	}
 
 	// Committed UpdateRole invalidates cache immediately.
 	nextPerms := []string{access.PermUsersRead, access.PermUsersDelete}
 	nextName := "QA Lead"
-	updated, err := svc.UpdateRole(t.Context(), access.UpdateRoleInput{
+	updated, err := svc.Roles().UpdateRole(t.Context(), access.UpdateRoleInput{
 		RoleID:      role.ID,
 		Name:        &nextName,
 		Permissions: &nextPerms,
@@ -194,17 +203,17 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 		t.Fatalf("unexpected counts after update: %+v", updated)
 	}
 
-	canDelete, err = svc.HasPermission(t.Context(), userID, access.PermUsersDelete)
+	canDelete, err = svc.Authorization().HasPermission(t.Context(), userID, access.PermUsersDelete)
 	if err != nil || !canDelete {
 		t.Fatalf("after update HasPermission(users:delete) = %v, err = %v; want true", canDelete, err)
 	}
-	canAudit, err := svc.HasPermission(t.Context(), userID, access.PermAuditRead)
+	canAudit, err := svc.Authorization().HasPermission(t.Context(), userID, access.PermAuditRead)
 	if err != nil || canAudit {
 		t.Fatalf("after update HasPermission(audit:read) = %v, err = %v; want false", canAudit, err)
 	}
 
 	// Localized sort=name places Super Administrator between QA Lead and Zeta Role in en-US.
-	zeta, err := svc.CreateRole(t.Context(), access.CreateRoleInput{
+	zeta, err := svc.Roles().CreateRole(t.Context(), access.CreateRoleInput{
 		Code: "zeta_role",
 		Name: "Zeta Role",
 	})
@@ -212,7 +221,7 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 		t.Fatalf("CreateRole(zeta_role) error = %v", err)
 	}
 	enCtx := i18n.WithLocale(t.Context(), i18n.LangEnUS)
-	sortedEn, err := svc.ListRoles(enCtx, access.RoleListFilter{
+	sortedEn, err := svc.Roles().ListRoles(enCtx, access.RoleListFilter{
 		Pagination: pagination.Normalize(1, 20),
 		Sort:       "name",
 		Order:      "asc",
@@ -234,12 +243,12 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		delErr = svc.DeleteRole(t.Context(), access.DeleteRoleInput{RoleID: zeta.ID, ActorID: &userID})
+		delErr = svc.Roles().DeleteRole(t.Context(), access.DeleteRoleInput{RoleID: zeta.ID, ActorID: &userID})
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		assignErr = svc.ReplaceUserRoles(t.Context(), userTwoID, []uuid.UUID{zeta.ID})
+		assignErr = svc.Roles().ReplaceUserRoles(t.Context(), userTwoID, []uuid.UUID{zeta.ID})
 	}()
 	close(start)
 	wg.Wait()
@@ -260,7 +269,7 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 
 	// Concurrent ReplaceUserRoles calls for the same user must serialize via per-user advisory lock
 	// so the final role assignment is one complete role set rather than a merged union.
-	roleAlpha, err := svc.CreateRole(t.Context(), access.CreateRoleInput{
+	roleAlpha, err := svc.Roles().CreateRole(t.Context(), access.CreateRoleInput{
 		Code:        "replace_alpha",
 		Name:        "Replace Alpha",
 		Permissions: []string{access.PermDashboardRead},
@@ -268,7 +277,7 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole(replace_alpha) error = %v", err)
 	}
-	roleBeta, err := svc.CreateRole(t.Context(), access.CreateRoleInput{
+	roleBeta, err := svc.Roles().CreateRole(t.Context(), access.CreateRoleInput{
 		Code:        "replace_beta",
 		Name:        "Replace Beta",
 		Permissions: []string{access.PermFilesRead},
@@ -283,19 +292,19 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	go func() {
 		defer replaceWG.Done()
 		<-replaceBarrier
-		replaceErrs[0] = svc.ReplaceUserRoles(t.Context(), userTwoID, []uuid.UUID{roleAlpha.ID})
+		replaceErrs[0] = svc.Roles().ReplaceUserRoles(t.Context(), userTwoID, []uuid.UUID{roleAlpha.ID})
 	}()
 	go func() {
 		defer replaceWG.Done()
 		<-replaceBarrier
-		replaceErrs[1] = svc.ReplaceUserRoles(t.Context(), userTwoID, []uuid.UUID{roleBeta.ID})
+		replaceErrs[1] = svc.Roles().ReplaceUserRoles(t.Context(), userTwoID, []uuid.UUID{roleBeta.ID})
 	}()
 	close(replaceBarrier)
 	replaceWG.Wait()
 	if replaceErrs[0] != nil || replaceErrs[1] != nil {
 		t.Fatalf("concurrent ReplaceUserRoles errors = %v", replaceErrs)
 	}
-	uaAfterReplace, err := svc.GetUserAccess(t.Context(), userTwoID)
+	uaAfterReplace, err := svc.Authorization().GetUserAccess(t.Context(), userTwoID)
 	if err != nil {
 		t.Fatalf("GetUserAccess(userTwoID) error = %v", err)
 	}
@@ -304,14 +313,14 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	}
 
 	// Deleting role while assigned to userID must fail with ROLES_IN_USE.
-	err = svc.DeleteRole(t.Context(), access.DeleteRoleInput{RoleID: role.ID, ActorID: &userID})
+	err = svc.Roles().DeleteRole(t.Context(), access.DeleteRoleInput{RoleID: role.ID, ActorID: &userID})
 	if appErr, ok := apperr.As(err); !ok || appErr.Code != access.ErrCodeRoleInUse {
 		t.Fatalf("DeleteRole(in-use) error = %v, want ROLES_IN_USE", err)
 	}
 
 	// Search with Chinese system role name.
 	zhSuper := bundle.Translate(i18n.LangZhCN, "ACCESS_ROLE_SUPER_ADMIN_NAME", nil)
-	listZh, err := svc.ListRoles(t.Context(), access.RoleListFilter{
+	listZh, err := svc.Roles().ListRoles(t.Context(), access.RoleListFilter{
 		Pagination: pagination.Normalize(1, 20),
 		Q:          zhSuper,
 	})
@@ -326,7 +335,7 @@ func TestAccessRolesPostgresIntegration(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `DELETE FROM user_roles WHERE role_id = $1`, role.ID); err != nil {
 		t.Fatalf("detach user_roles: %v", err)
 	}
-	if err := svc.DeleteRole(t.Context(), access.DeleteRoleInput{RoleID: role.ID, ActorID: &userID}); err != nil {
+	if err := svc.Roles().DeleteRole(t.Context(), access.DeleteRoleInput{RoleID: role.ID, ActorID: &userID}); err != nil {
 		t.Fatalf("DeleteRole(unused) error = %v", err)
 	}
 }
@@ -349,7 +358,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}
 
 	// Customize a system menu's icon/visibility and re-run SyncCatalog: customizations and bilingual title_key must survive.
-	tree, err := svc.ListMenuTree(t.Context())
+	tree, err := svc.Menus().ListMenuTree(t.Context())
 	if err != nil || len(tree) < 2 {
 		t.Fatalf("ListMenuTree() = %+v, err = %v", tree, err)
 	}
@@ -357,7 +366,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	zhTitle := bundle.Translate(i18n.LangZhCN, sysGeneral.TitleKey, nil)
 	customIcon := "Compass"
 	hidden := false
-	patchedSys, err := svc.UpdateMenu(t.Context(), access.UpdateMenuInput{
+	patchedSys, err := svc.Menus().UpdateMenu(t.Context(), access.UpdateMenuInput{
 		MenuID:  sysGeneral.ID,
 		Title:   &zhTitle,
 		Icon:    &customIcon,
@@ -372,7 +381,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	if err := svc.SyncCatalog(t.Context()); err != nil {
 		t.Fatalf("second SyncCatalog() error = %v", err)
 	}
-	reloadedTree, err := svc.ListMenuTree(t.Context())
+	reloadedTree, err := svc.Menus().ListMenuTree(t.Context())
 	if err != nil {
 		t.Fatalf("ListMenuTree() after resync error = %v", err)
 	}
@@ -388,7 +397,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 		t.Fatalf("seed temp permission: %v", err)
 	}
 
-	dirA, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	dirA, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		Type:      access.MenuTypeDirectory,
 		Code:      "it_dir_a",
 		Title:     "Dir A",
@@ -398,7 +407,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMenu(dirA): %v", err)
 	}
-	dirB, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	dirB, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		Type:      access.MenuTypeDirectory,
 		Code:      "it_dir_b",
 		Title:     "Dir B",
@@ -410,7 +419,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}
 
 	// Duplicate menu code -> 409 MENUS_CODE_CONFLICT.
-	if _, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		Type:    access.MenuTypeDirectory,
 		Code:    "it_dir_a",
 		Title:   "Dup Dir A",
@@ -441,18 +450,18 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}
 
 	// DeleteMenu on dirA while leaf exists -> 409 MENUS_HAS_CHILDREN; after deleting leaf, dirA can stay for concurrency test.
-	if err := svc.DeleteMenu(t.Context(), access.DeleteMenuInput{MenuID: dirA.ID}); err == nil {
+	if err := svc.Menus().DeleteMenu(t.Context(), access.DeleteMenuInput{MenuID: dirA.ID}); err == nil {
 		t.Fatal("expected MENUS_HAS_CHILDREN")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Code != access.ErrCodeMenuHasChildren {
 		t.Fatalf("DeleteMenu(dirA with child) err = %v, want MENUS_HAS_CHILDREN", err)
 	}
-	if err := svc.DeleteMenu(t.Context(), access.DeleteMenuInput{MenuID: leafID}); err != nil {
+	if err := svc.Menus().DeleteMenu(t.Context(), access.DeleteMenuInput{MenuID: leafID}); err != nil {
 		t.Fatalf("DeleteMenu(leafID) err = %v", err)
 	}
 
 	// ReorderMenus rolls back earlier updates when a subsequent item is missing.
 	missingID := uuid.Must(uuid.NewV7())
-	_, err = svc.ReorderMenus(t.Context(), access.ReorderMenusInput{
+	_, err = svc.Menus().ReorderMenus(t.Context(), access.ReorderMenusInput{
 		Items: []access.ReorderMenuItem{
 			{ID: dirA.ID, ParentID: nil, SortOrder: 999},
 			{ID: missingID, ParentID: nil, SortOrder: 1},
@@ -478,7 +487,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-barrier
-		_, errs[0] = svc.UpdateMenu(t.Context(), access.UpdateMenuInput{
+		_, errs[0] = svc.Menus().UpdateMenu(t.Context(), access.UpdateMenuInput{
 			MenuID:   dirA.ID,
 			ParentID: &dirB.ID,
 		})
@@ -486,7 +495,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-barrier
-		_, errs[1] = svc.UpdateMenu(t.Context(), access.UpdateMenuInput{
+		_, errs[1] = svc.Menus().UpdateMenu(t.Context(), access.UpdateMenuInput{
 			MenuID:   dirB.ID,
 			ParentID: &dirA.ID,
 		})
@@ -521,7 +530,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	`, uuid.Must(uuid.NewV7())).Scan(&menuUserID); err != nil {
 		t.Fatalf("insert menu_user: %v", err)
 	}
-	menuRole, err := svc.CreateRole(t.Context(), access.CreateRoleInput{
+	menuRole, err := svc.Roles().CreateRole(t.Context(), access.CreateRoleInput{
 		Code:        "menu_viewer",
 		Name:        "Menu Viewer",
 		Permissions: []string{access.PermUsersRead},
@@ -529,11 +538,11 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole(menu_viewer): %v", err)
 	}
-	if err := svc.AssignRoleByCode(t.Context(), menuUserID, menuRole.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), menuUserID, menuRole.Code); err != nil {
 		t.Fatalf("AssignRoleByCode(menu_viewer): %v", err)
 	}
 
-	customDir, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	customDir, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		Type:      access.MenuTypeDirectory,
 		Code:      "it_nav_dir",
 		Title:     "Nav Dir",
@@ -543,7 +552,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMenu(customDir): %v", err)
 	}
-	emptyDir, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	emptyDir, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		Type:      access.MenuTypeDirectory,
 		Code:      "it_empty_dir",
 		Title:     "Empty Dir",
@@ -553,7 +562,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMenu(emptyDir): %v", err)
 	}
-	if _, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		ParentID:       &emptyDir.ID,
 		Type:           access.MenuTypeMenu,
 		Code:           "it_hidden_leaf",
@@ -565,7 +574,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateMenu(hidden): %v", err)
 	}
-	if _, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		ParentID:       &customDir.ID,
 		Type:           access.MenuTypeMenu,
 		Code:           "it_disabled_leaf",
@@ -578,7 +587,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateMenu(disabled): %v", err)
 	}
-	activeLeaf, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	activeLeaf, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		ParentID:       &customDir.ID,
 		Type:           access.MenuTypeMenu,
 		Code:           "it_active_leaf",
@@ -591,7 +600,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMenu(activeLeaf): %v", err)
 	}
-	if _, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		ParentID:       &activeLeaf.ID,
 		Type:           access.MenuTypeButton,
 		Code:           "it_active_btn",
@@ -601,7 +610,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateMenu(button): %v", err)
 	}
-	if _, err := svc.CreateMenu(t.Context(), access.CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), access.CreateMenuInput{
 		ParentID:       &customDir.ID,
 		Type:           access.MenuTypeMenu,
 		Code:           "it_audit_leaf",
@@ -614,7 +623,7 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 		t.Fatalf("CreateMenu(auditLeaf): %v", err)
 	}
 
-	userTree, err := svc.ListUserMenuTree(t.Context(), menuUserID)
+	userTree, err := svc.Menus().ListUserMenuTree(t.Context(), menuUserID)
 	if err != nil {
 		t.Fatalf("ListUserMenuTree() error = %v", err)
 	}
@@ -633,13 +642,13 @@ func TestAccessMenusPostgresIntegration(t *testing.T) {
 
 	// Grant audit:read to menuRole and verify ListUserMenuTree immediately reflects the newly permitted node sorted ahead (sortOrder=1 < 2).
 	expandedPerms := []string{access.PermUsersRead, access.PermAuditRead}
-	if _, err := svc.UpdateRole(t.Context(), access.UpdateRoleInput{
+	if _, err := svc.Roles().UpdateRole(t.Context(), access.UpdateRoleInput{
 		RoleID:      menuRole.ID,
 		Permissions: &expandedPerms,
 	}); err != nil {
 		t.Fatalf("UpdateRole(expand perms): %v", err)
 	}
-	updatedUserTree, err := svc.ListUserMenuTree(t.Context(), menuUserID)
+	updatedUserTree, err := svc.Menus().ListUserMenuTree(t.Context(), menuUserID)
 	if err != nil {
 		t.Fatalf("ListUserMenuTree() after UpdateRole error = %v", err)
 	}

@@ -46,7 +46,7 @@ type App struct {
 	caches           cacheStores
 	rateLimiter      *httpserver.RateLimiter
 	storage          *storage.Registry
-	access           *access.Service
+	permissions      access.PermissionChecker
 	accessHandler    *access.Handler
 	audit            *audit.Service
 	auditHandler     *audit.Handler
@@ -236,7 +236,7 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		a.cfg.Auth,
 		a.db,
 		account.ServiceDeps{
-			Access:     &accountAccessAdapter{svc: accessSvc},
+			Access:     &accountAccessAdapter{svc: accessSvc.Roles(), svcAuth: accessSvc.Authorization()},
 			Files:      &accountFilesAdapter{svc: filesSvc},
 			Hasher:     a.hasher,
 			JWT:        a.jwt,
@@ -251,7 +251,7 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 	// Layer 3 (orchestration & read aggregation — depends strictly downward on Layer 1 & Layer 2):
 	setupSvc := setup.NewService(setup.ServiceDeps{
 		Identity: &setupAccountAdapter{svc: accountSvc},
-		Roles:    accessSvc,
+		Roles:    accessSvc.Roles(),
 		Tx:       a.tx,
 		Audit:    auditSvc,
 		Log:      a.log,
@@ -271,8 +271,8 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 
 	a.audit = auditSvc
 	a.auditHandler = audit.NewHandler(auditSvc)
-	a.access = accessSvc
-	a.accessHandler = access.NewHandler(accessSvc, a.i18n)
+	a.permissions = accessSvc.Authorization()
+	a.accessHandler = access.NewHandler(accessSvc.Roles(), accessSvc.Menus(), a.i18n)
 	a.files = filesSvc
 	a.filesHandler = files.NewHandler(filesSvc, files.HandlerOptions{RateLimiter: a.rateLimiter})
 	a.account = accountSvc

@@ -4,16 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/database"
-	"tianshu/internal/platform/i18n"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/auditlog"
 	"tianshu/internal/shared/authctx"
@@ -25,14 +22,13 @@ const (
 	catalogSyncAdvisoryLockKey = int64(0x7469616e73687504)
 )
 
-// Service coordinates RBAC catalog seeding, role CRUD, role assignment, and cached permission checks.
+// Service wires the access capabilities and coordinates their startup synchronization.
 type Service struct {
-	store store
-	tx    TxRunner
-	cache cache.Cache
-	i18n  *i18n.Bundle
-	audit auditlog.Recorder
-	log   *slog.Logger
+	catalog       catalogStore
+	tx            TxRunner
+	roles         RoleService
+	authorization *AuthorizationService
+	menus         MenuService
 }
 
 // NewService creates a new access Service backed by PostgreSQL.
@@ -47,71 +43,70 @@ func NewService(pool *pgxpool.Pool, deps ...ServiceDeps) *Service {
 	return newServiceWithStore(newStore(pool), d)
 }
 
-func newServiceWithStore(s store, d ServiceDeps) *Service {
+func newServiceWithStore(s accessStores, d ServiceDeps) *Service {
 	log := d.Log
 	if log == nil {
 		log = slog.Default()
 	}
+	mutations := mutationSupport{tx: d.Tx, audit: d.Audit}
+	cached := &userAccessCache{backend: d.Cache, log: log}
+	authorization := &AuthorizationService{store: s, cache: cached}
 	return &Service{
-		store: s,
-		tx:    d.Tx,
-		cache: d.Cache,
-		i18n:  d.I18n,
-		audit: d.Audit,
-		log:   log,
+		catalog:       s,
+		tx:            d.Tx,
+		authorization: authorization,
+		roles: RoleService{
+			mutationSupport:       mutations,
+			store:                 s,
+			i18n:                  d.I18n,
+			invalidateAfterCommit: cached.scheduleCacheInvalidate,
+		},
+		menus: MenuService{
+			mutationSupport: mutations,
+			store:           s,
+			getUserAccess:   authorization.GetUserAccess,
+			i18n:            d.I18n,
+			log:             log,
+		},
 	}
 }
 
-// SyncCatalog idempotently upserts all declarative permissions and built-in system roles in one transaction.
+// Roles returns the role management and assignment capability.
+func (s *Service) Roles() *RoleService { return &s.roles }
+
+// Authorization returns the read-only authorization capability.
+func (s *Service) Authorization() *AuthorizationService { return s.authorization }
+
+// Menus returns the menu management and navigation capability.
+func (s *Service) Menus() *MenuService { return &s.menus }
+
+// SyncCatalog synchronizes permissions, system role grants and menus atomically.
 func (s *Service) SyncCatalog(ctx context.Context) error {
-	return s.withinTx(ctx, func(txCtx context.Context) error {
+	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		// Serialize concurrent instance startups so catalog upserts never interleave.
 		if err := database.AcquireAdvisoryXactLock(txCtx, catalogSyncAdvisoryLockKey); err != nil {
 			return apperr.Internal(err)
 		}
 		perms := Catalog()
 		for _, p := range perms {
-			if err := s.store.UpsertPermission(txCtx, p); err != nil {
+			if err := s.catalog.UpsertPermission(txCtx, p); err != nil {
 				return apperr.Internal(fmt.Errorf("upsert permission %s: %w", p.Code, err))
 			}
 		}
-
-		for _, role := range SystemRoles() {
-			newID, err := uuid.NewV7()
-			if err != nil {
-				return apperr.Internal(fmt.Errorf("generate role uuid: %w", err))
-			}
-			roleID, err := s.store.EnsureSystemRole(txCtx, newID, role)
-			if err != nil {
-				return apperr.Internal(fmt.Errorf("ensure system role %s: %w", role.Code, err))
-			}
-			if role.AllPermissions {
-				for _, p := range perms {
-					if err := s.store.GrantRolePermission(txCtx, roleID, p.Code); err != nil {
-						return apperr.Internal(fmt.Errorf("grant %s to %s: %w", p.Code, role.Code, err))
-					}
-				}
-			}
+		if err := s.roles.syncSystemRoles(txCtx, perms); err != nil {
+			return err
 		}
-
-		return s.syncSystemMenus(txCtx)
+		return s.menus.syncSystemMenus(txCtx)
 	})
 }
 
-// ListPermissionGroups returns the declarative permission catalog grouped by module.
-func (s *Service) ListPermissionGroups() []PermissionGroupDef {
-	return PermissionGroups()
+// mutationSupport keeps audit entries in the same transaction as role and menu writes.
+type mutationSupport struct {
+	tx    TxRunner
+	audit auditlog.Recorder
 }
 
-func userRoleAdvisoryLockKey(userID uuid.UUID) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("tianshu:user_roles:"))
-	_, _ = h.Write(userID[:])
-	// Force MSB=1 so per-user lock keys live in negative int64 space and never collide with static keys.
-	return int64(h.Sum64() | (uint64(1) << 63))
-}
-
-func (s *Service) recordAudit(
+func (s mutationSupport) recordAudit(
 	ctx context.Context,
 	actorID *uuid.UUID,
 	actorUsername string,
@@ -146,11 +141,11 @@ func (s *Service) recordAudit(
 	return nil
 }
 
-func (s *Service) withinTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	if s.tx == nil {
+func withinTx(ctx context.Context, tx TxRunner, fn func(ctx context.Context) error) error {
+	if tx == nil {
 		return apperr.Internal(errors.New("access service: tx runner not configured"))
 	}
-	err := s.tx.WithinTx(ctx, fn)
+	err := tx.WithinTx(ctx, fn)
 	if err != nil {
 		if _, ok := apperr.As(err); !ok {
 			return apperr.Internal(err)
