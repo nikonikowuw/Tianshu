@@ -36,11 +36,12 @@ import (
 )
 
 type accessAdapter struct {
-	svc *access.Service
+	roles         *access.RoleService
+	authorization *access.AuthorizationService
 }
 
 func (a *accessAdapter) GetUserAccess(ctx context.Context, userID uuid.UUID) (account.UserAccess, error) {
-	ua, err := a.svc.GetUserAccess(ctx, userID)
+	ua, err := a.authorization.GetUserAccess(ctx, userID)
 	if err != nil {
 		return account.UserAccess{}, err
 	}
@@ -48,7 +49,7 @@ func (a *accessAdapter) GetUserAccess(ctx context.Context, userID uuid.UUID) (ac
 }
 
 func (a *accessAdapter) ResolveRoles(ctx context.Context, ids []uuid.UUID) ([]account.RoleRef, error) {
-	refs, err := a.svc.ResolveRoles(ctx, ids)
+	refs, err := a.roles.ResolveRoles(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +57,7 @@ func (a *accessAdapter) ResolveRoles(ctx context.Context, ids []uuid.UUID) ([]ac
 }
 
 func (a *accessAdapter) ListRolesByUserIDs(ctx context.Context, userIDs []uuid.UUID) (map[uuid.UUID][]account.RoleRef, error) {
-	m, err := a.svc.ListRolesByUserIDs(ctx, userIDs)
+	m, err := a.roles.ListRolesByUserIDs(ctx, userIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -68,15 +69,15 @@ func (a *accessAdapter) ListRolesByUserIDs(ctx context.Context, userIDs []uuid.U
 }
 
 func (a *accessAdapter) ListUserIDsByRoleIDs(ctx context.Context, roleIDs []uuid.UUID) ([]uuid.UUID, error) {
-	return a.svc.ListUserIDsByRoleIDs(ctx, roleIDs)
+	return a.roles.ListUserIDsByRoleIDs(ctx, roleIDs)
 }
 
 func (a *accessAdapter) ListUserIDsByRoleCode(ctx context.Context, code string) ([]uuid.UUID, error) {
-	return a.svc.ListUserIDsByRoleCode(ctx, code)
+	return a.roles.ListUserIDsByRoleCode(ctx, code)
 }
 
 func (a *accessAdapter) ReplaceUserRoles(ctx context.Context, userID uuid.UUID, roleIDs []uuid.UUID) error {
-	return a.svc.ReplaceUserRoles(ctx, userID, roleIDs)
+	return a.roles.ReplaceUserRoles(ctx, userID, roleIDs)
 }
 
 func mapRoleRefs(in []access.RoleRef) []account.RoleRef {
@@ -200,7 +201,7 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 	}
 
 	idSvc := account.NewService(config.Default().Auth, pool, account.ServiceDeps{
-		Access: &accessAdapter{svc: accessSvc},
+		Access: &accessAdapter{roles: accessSvc.Roles(), authorization: accessSvc.Authorization()},
 		Hasher: hasher,
 		JWT:    jwtMgr,
 		Tx:     tx,
@@ -217,7 +218,7 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateInitialAdmin(1): %v", err)
 	}
-	if err := accessSvc.AssignRoleByCode(ctx, u1.ID, access.RoleCodeSuperAdmin); err != nil {
+	if err := accessSvc.Roles().AssignRoleByCode(ctx, u1.ID, access.RoleCodeSuperAdmin); err != nil {
 		t.Fatalf("AssignRoleByCode(1): %v", err)
 	}
 
@@ -230,7 +231,7 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 		t.Fatalf("Verify(admin1): %v", err)
 	}
 
-	opts, err := accessSvc.ListRoleOptions(ctx)
+	opts, err := accessSvc.Roles().ListRoleOptions(ctx)
 	if err != nil {
 		t.Fatalf("ListRoleOptions: %v", err)
 	}
@@ -353,7 +354,7 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 	}
 
 	// Soft-delete an ordinary user with a role & active session, verify both are cleared, and recreate with same username/email.
-	customRole, err := accessSvc.CreateRole(ctx, access.CreateRoleInput{
+	customRole, err := accessSvc.Roles().CreateRole(ctx, access.CreateRoleInput{
 		Code:        "temp_role",
 		Name:        "Temp Role",
 		Permissions: []string{"users:read"},
@@ -392,7 +393,7 @@ func TestIdentityConcurrentLastSuperAdminAndSoftDeleteRebuild(t *testing.T) {
 		t.Fatalf("expected 401 on soft-deleted refresh, got %v", err)
 	}
 	// Clearing user_roles on soft delete releases ROLES_IN_USE so customRole can be deleted.
-	if err := accessSvc.DeleteRole(ctx, access.DeleteRoleInput{RoleID: customRole.ID}); err != nil {
+	if err := accessSvc.Roles().DeleteRole(ctx, access.DeleteRoleInput{RoleID: customRole.ID}); err != nil {
 		t.Fatalf("expected custom role deletable after user soft delete, got %v", err)
 	}
 
@@ -588,7 +589,7 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 	}
 
 	idSvc := account.NewService(config.Default().Auth, pool, account.ServiceDeps{
-		Access: &accessAdapter{svc: accessSvc},
+		Access: &accessAdapter{roles: accessSvc.Roles(), authorization: accessSvc.Authorization()},
 		Hasher: hasher,
 		JWT:    jwtMgr,
 		Tx:     tx,
@@ -604,7 +605,7 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateInitialAdmin: %v", err)
 	}
-	if err := accessSvc.AssignRoleByCode(ctx, admin.ID, access.RoleCodeSuperAdmin); err != nil {
+	if err := accessSvc.Roles().AssignRoleByCode(ctx, admin.ID, access.RoleCodeSuperAdmin); err != nil {
 		t.Fatalf("AssignRoleByCode: %v", err)
 	}
 	adminSess := uuid.Must(uuid.NewV7())
@@ -615,7 +616,7 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 		t.Fatalf("insert admin session: %v", err)
 	}
 
-	roleOps, err := accessSvc.CreateRole(ctx, access.CreateRoleInput{
+	roleOps, err := accessSvc.Roles().CreateRole(ctx, access.CreateRoleInput{
 		Code:        "ops_viewer",
 		Name:        "Ops Viewer",
 		Permissions: []string{"users:read"},
@@ -819,11 +820,11 @@ func TestIdentityUniqueConflictsListSQLAndTxRollbackPostgres(t *testing.T) {
 
 	// 3. Cross-module tx rollback: prime access cache, then trigger failing AuditRecorder inside UpdateUser.
 	// Neither users/user_roles changes nor AfterCommit cache invalidation may persist.
-	if _, err := accessSvc.GetUserAccess(ctx, uSpecial.ID); err != nil {
+	if _, err := accessSvc.Authorization().GetUserAccess(ctx, uSpecial.ID); err != nil {
 		t.Fatalf("prime GetUserAccess cache: %v", err)
 	}
 	rollbackSvc := account.NewService(config.Default().Auth, pool, account.ServiceDeps{
-		Access: &accessAdapter{svc: accessSvc},
+		Access: &accessAdapter{roles: accessSvc.Roles(), authorization: accessSvc.Authorization()},
 		Hasher: hasher,
 		JWT:    jwtMgr,
 		Tx:     tx,
@@ -940,7 +941,7 @@ func TestProfileAvatarLockPasswordAndSessionInvalidationPostgres(t *testing.T) {
 	})
 
 	idSvc := account.NewService(config.Default().Auth, pool, account.ServiceDeps{
-		Access: &accessAdapter{svc: accessSvc},
+		Access: &accessAdapter{roles: accessSvc.Roles(), authorization: accessSvc.Authorization()},
 		Files:  &filesAvatarAdapter{svc: fileSvc},
 		Hasher: hasher,
 		JWT:    jwtMgr,

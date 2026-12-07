@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -425,6 +426,8 @@ func TestFindAdapterBackfillsDetectsViolation(t *testing.T) {
 func wire() {
 	adapter := &setupAccountAdapter{}
 	adapter.svc = nil
+	accessAdapter := &accountAccessAdapter{svcAuth: nil}
+	accessAdapter.svcAuth = nil
 	ok := &setupAccountAdapter{svc: nil}
 	_ = ok
 }`
@@ -433,8 +436,8 @@ func wire() {
 	if err != nil {
 		t.Fatalf("parse fixture: %v", err)
 	}
-	if got := findAdapterBackfills(fset, fileAST); len(got) != 1 {
-		t.Fatalf("findAdapterBackfills() = %v, want exactly 1 violation", got)
+	if got := findAdapterBackfills(fset, fileAST); len(got) != 2 {
+		t.Fatalf("findAdapterBackfills() = %v, want 2 violations", got)
 	}
 }
 
@@ -549,6 +552,26 @@ func wire() {
 			wantSubstr: "layer violation (direct:files.ServiceDeps): files (layer 1) must not depend on account (layer 2)",
 		},
 		{
+			name: "secondary adapter capability edge violates DAG",
+			adaptersSrc: `package app
+type badAdapter struct { svc *audit.Service; svcAuth *account.Service }
+var _ access.SomePort = (*badAdapter)(nil)
+`,
+			appSrc:     `package app`,
+			wantSubstr: "layer violation (adapter:badAdapter): access (layer 1) must not depend on account (layer 2)",
+		},
+		{
+			name:        "module capability accessor in ServiceDeps violates DAG",
+			adaptersSrc: `package app`,
+			appSrc: `package app
+func wire() {
+	accessSvc := access.NewService()
+	_ = files.NewService(files.ServiceDeps{Upstream: accessSvc.Authorization()})
+}
+`,
+			wantSubstr: "layer violation (direct:files.ServiceDeps): files (layer 1) must not depend on access (layer 1)",
+		},
+		{
 			name:        "inline adapter literal in ServiceDeps violates DAG",
 			adaptersSrc: `package app`,
 			appSrc: `package app
@@ -606,7 +629,7 @@ func analyzeModuleLayerDAG(adaptersAST, appAST *ast.File) ([]moduleEdge, []strin
 
 // collectAdapterEdges extracts consumer -> provider edges from adapter structs and compile-time assertions in adapters.go.
 func collectAdapterEdges(fileAST *ast.File) ([]moduleEdge, []string) {
-	adapterProvider := make(map[string]string)
+	adapterProviders := make(map[string][]string)
 	for _, decl := range fileAST.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.TYPE {
@@ -623,11 +646,14 @@ func collectAdapterEdges(fileAST *ast.File) ([]moduleEdge, []string) {
 			}
 			for _, field := range st.Fields.List {
 				for _, name := range field.Names {
-					if name.Name != "svc" {
+					if !isAdapterServiceField(name.Name) {
 						continue
 					}
 					if pkg := extractPackageName(field.Type); pkg != "" {
-						adapterProvider[ts.Name.Name] = pkg
+						providers := adapterProviders[ts.Name.Name]
+						if !slices.Contains(providers, pkg) {
+							adapterProviders[ts.Name.Name] = append(providers, pkg)
+						}
 					}
 				}
 			}
@@ -654,22 +680,24 @@ func collectAdapterEdges(fileAST *ast.File) ([]moduleEdge, []string) {
 			if consumerPkg == "" || adapterType == "" {
 				continue
 			}
-			providerPkg, ok := adapterProvider[adapterType]
-			if !ok {
-				violations = append(violations, "adapter "+adapterType+" implements "+consumerPkg+" interface but has no `svc` field referencing a module")
+			providers := adapterProviders[adapterType]
+			if len(providers) == 0 {
+				violations = append(violations, "adapter "+adapterType+" implements "+consumerPkg+" interface but has no service field referencing a module")
 				continue
 			}
 			asserted[adapterType] = true
-			edges = append(edges, moduleEdge{
-				consumer: consumerPkg,
-				provider: providerPkg,
-				source:   "adapter:" + adapterType,
-			})
+			for _, providerPkg := range providers {
+				edges = append(edges, moduleEdge{
+					consumer: consumerPkg,
+					provider: providerPkg,
+					source:   "adapter:" + adapterType,
+				})
+			}
 		}
 	}
-	for adapterType, providerPkg := range adapterProvider {
+	for adapterType, providers := range adapterProviders {
 		if !asserted[adapterType] {
-			violations = append(violations, "adapter "+adapterType+" wraps module "+providerPkg+" but has no compile-time interface assertion (var _ <consumer>.<Interface> = (*"+adapterType+")(nil))")
+			violations = append(violations, "adapter "+adapterType+" wraps module "+strings.Join(providers, ", ")+" but has no compile-time interface assertion (var _ <consumer>.<Interface> = (*"+adapterType+")(nil))")
 		}
 	}
 	return edges, violations
@@ -745,6 +773,10 @@ func extractReferencedModuleVars(expr ast.Expr, varModule map[string]string) []s
 		if mod, ok := varModule[v.Name]; ok {
 			return []string{mod}
 		}
+	case *ast.CallExpr:
+		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+			return extractReferencedModuleVars(sel.X, varModule)
+		}
 	case *ast.UnaryExpr:
 		return extractReferencedModuleVars(v.X, varModule)
 	case *ast.CompositeLit:
@@ -785,8 +817,11 @@ func extractAdapterTypeName(expr ast.Expr) string {
 	return ""
 }
 
-// findAdapterBackfills reports assignments of the form `<expr>.svc = ...`, the field every
-// internal/app adapter uses to hold its wrapped module service.
+func isAdapterServiceField(name string) bool {
+	return name == "svc" || (strings.HasPrefix(name, "svc") && len(name) > 3 && name[3] >= 'A' && name[3] <= 'Z')
+}
+
+// findAdapterBackfills reports assignments to adapter service fields after construction.
 func findAdapterBackfills(fset *token.FileSet, fileAST *ast.File) []token.Position {
 	var out []token.Position
 	ast.Inspect(fileAST, func(n ast.Node) bool {
@@ -795,7 +830,7 @@ func findAdapterBackfills(fset *token.FileSet, fileAST *ast.File) []token.Positi
 			return true
 		}
 		for _, lhs := range assign.Lhs {
-			if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "svc" {
+			if sel, ok := lhs.(*ast.SelectorExpr); ok && isAdapterServiceField(sel.Sel.Name) {
 				out = append(out, fset.Position(assign.Pos()))
 			}
 		}

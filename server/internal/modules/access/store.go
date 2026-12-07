@@ -48,14 +48,19 @@ type updateRoleRecord struct {
 	ActorID     *uuid.UUID
 }
 
-// store defines the private persistence boundary owned by the access module.
-type store interface {
+type catalogStore interface {
 	UpsertPermission(ctx context.Context, def PermissionDef) error
+}
+
+type authorizationStore interface {
+	GetUserAccessData(ctx context.Context, userID uuid.UUID) (UserAccess, error)
+}
+
+type roleStore interface {
 	EnsureSystemRole(ctx context.Context, id uuid.UUID, def SystemRoleDef) (uuid.UUID, error)
 	GrantRolePermission(ctx context.Context, roleID uuid.UUID, permCode string) error
 	GetRoleIDByCode(ctx context.Context, code string) (uuid.UUID, error)
 	AssignUserRole(ctx context.Context, userID, roleID uuid.UUID) error
-	GetUserAccessData(ctx context.Context, userID uuid.UUID) (UserAccess, error)
 	ListRoleUserIDs(ctx context.Context, roleID uuid.UUID) ([]uuid.UUID, error)
 
 	CountRoles(ctx context.Context, q listRolesQuery) (int64, error)
@@ -75,7 +80,9 @@ type store interface {
 	DeleteUserRoles(ctx context.Context, userID uuid.UUID) error
 	ListUserIDsByRoleIDs(ctx context.Context, roleIDs []uuid.UUID) ([]uuid.UUID, error)
 	ListUserIDsByRoleCode(ctx context.Context, code string) ([]uuid.UUID, error)
+}
 
+type menuStore interface {
 	EnsureSystemMenu(ctx context.Context, id uuid.UUID, parentID *uuid.UUID, def SystemMenuDef) (uuid.UUID, error)
 	ListMenus(ctx context.Context) ([]Menu, error)
 	GetMenuByID(ctx context.Context, id uuid.UUID) (Menu, error)
@@ -87,11 +94,19 @@ type store interface {
 	DeleteMenu(ctx context.Context, id uuid.UUID) error
 }
 
+// Only the construction path needs all persistence capabilities.
+type accessStores interface {
+	catalogStore
+	roleStore
+	authorizationStore
+	menuStore
+}
+
 type pgStore struct {
 	pool *pgxpool.Pool
 }
 
-var _ store = (*pgStore)(nil)
+var _ accessStores = (*pgStore)(nil)
 
 func newStore(pool *pgxpool.Pool) *pgStore {
 	return &pgStore{pool: pool}

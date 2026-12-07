@@ -65,7 +65,7 @@
 
 ### 跨模块协作方式
 
-- 写操作严禁跨表直改，必须通过目标模块的 `Service` 完成；需强一致性时由调用方在 `service.go` 通过 `TxManager.WithinTx`（或只读一致性快照 `TxManager.WithinReadTx`）开启事务并透传 `ctx`；未注入 `TxRunner` / `ReadTxRunner` 时必须 fail-closed 报错，严禁静默降级为无事务执行。
+- 写操作严禁跨表直改，必须通过目标模块的服务能力完成；需强一致性时由调用方在 `service.go` 通过 `TxManager.WithinTx`（或只读一致性快照 `TxManager.WithinReadTx`）开启事务并透传 `ctx`；未注入 `TxRunner` / `ReadTxRunner` 时必须 fail-closed 报错，严禁静默降级为无事务执行。
 - 依赖声明固定写在 `<A>/deps.go` 中作为消费方窄接口：
   - 横切通用契约优先复用 `internal/shared/*`（如 `auditlog.Recorder` / `auditlog.Entry` / `auditlog.RequestMeta`、`authctx.Identity`），`internal/app` 可直接注入 `audit.Service` 等通用实现，避免重复包装适配器。
   - 接口方法涉及 `<B>` 领域结构体数据时，在 `<A>/deps.go` 定义 `<A>` 所需的精简结构体，并在 `internal/app/adapters.go` 中编写薄适配器完成 `<B>` 模型到 `<A>` 结构的转换。
@@ -81,6 +81,12 @@
 - 严格单向调用：`router.go` → `handler*.go` → `service*.go` → `store*.go` → `internal/dbgen`。
 - **必须导出**：`Service`、`NewService`、`Handler`、`NewHandler`、`LocalesFS`、`RegisterRoutes`（如需公开接口则另增 `RegisterPublicRoutes`）、供 `app` 适配或测试引用的领域模型、错误码与 `deps.go` 中的消费方窄接口/局部结构（用于 `ServiceDeps` 注入与 `internal/app/adapters.go` 编译期接口断言）。
 - **必须私有（小写）**：`store` 结构体及 `newStore`（仅在 `NewService` 内部实例化）、`request.go`/`response.go` 结构体、`handler*.go` 中的具体接口方法。
+
+### `access` 模块内职责
+
+- 权限目录只声明和校验权限码；系统角色的默认授权策略归角色能力，菜单声明归菜单能力。三者仍在同一 `access` 包，不改变模块层级或表归属。
+- `access.Service` 只装配能力并负责 `SyncCatalog`：在同一个事务与咨询锁内依次同步权限、系统角色授权、系统菜单。调用方按需使用 `Roles()`、`Authorization()` 或 `Menus()`，不通过 `Service` 转发业务方法。
+- 角色写入与授权读取使用各自的私有持久化接口，共用同一个 sqlc 存储实现。角色不调用授权查询；运行期的角色权限和用户角色变更只在提交后触发共享权限缓存失效，启动同步不触发该钩子。事务内的授权查询绕开缓存读取当前事务的数据。菜单只读取授权结果用于筛选导航。
 
 ## 3. 运行时收口契约
 

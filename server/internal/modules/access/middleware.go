@@ -15,7 +15,7 @@ type PermissionChecker interface {
 	HasPermission(ctx context.Context, userID uuid.UUID, permissionCode string) (bool, error)
 }
 
-var _ PermissionChecker = (*Service)(nil)
+var _ PermissionChecker = (*AuthorizationService)(nil)
 
 // RequirePermission enforces that the authenticated caller holds permissionCode.
 func RequirePermission(checker PermissionChecker, permissionCode string) gin.HandlerFunc {

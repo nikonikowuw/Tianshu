@@ -225,3 +225,20 @@ Topics: [.trellis/spec/workflow/review.md](../../spec/workflow/review.md)
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 14: 收窄 access 模块内能力边界
+<!-- trellis-session: v=3 fp=178fd12c8cbacc95 -->
+
+**Date**: 2026-12-07
+**Task**: 收窄 access 模块内能力边界
+**Branch**: `refactor/access-capability-boundaries`
+
+### Summary
+
+在原 access 包内拆分权限目录、角色管理、只读授权及菜单能力；Service 只负责装配与原子启动同步。保留角色写入提交后触发共享版本缓存失效、事务内授权绕过缓存的语义；不改变 HTTP、表结构或前端。菜单模块迁移和资料用例拆分不在本轮范围。
+Topics: [.trellis/spec/backend/architecture.md](../../spec/backend/architecture.md)
+
+### Git Commits
+
+(No associated commits)

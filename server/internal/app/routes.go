@@ -86,46 +86,46 @@ func (a *App) registerRoutes() {
 				},
 			}))
 		}
-		if a.accountHandler != nil && a.access != nil {
+		if a.accountHandler != nil && a.permissions != nil {
 			a.accountHandler.RegisterRoutes(authedV1, account.RoutePermissions{
-				RequireRead:   access.RequirePermission(a.access, access.PermUsersRead),
-				RequireCreate: access.RequirePermission(a.access, access.PermUsersCreate),
-				RequireUpdate: access.RequirePermission(a.access, access.PermUsersUpdate),
-				RequireDelete: access.RequirePermission(a.access, access.PermUsersDelete),
+				RequireRead:   access.RequirePermission(a.permissions, access.PermUsersRead),
+				RequireCreate: access.RequirePermission(a.permissions, access.PermUsersCreate),
+				RequireUpdate: access.RequirePermission(a.permissions, access.PermUsersUpdate),
+				RequireDelete: access.RequirePermission(a.permissions, access.PermUsersDelete),
 			})
 		}
-		if a.accessHandler != nil && a.access != nil && a.activeCaller != nil {
+		if a.accessHandler != nil && a.permissions != nil && a.activeCaller != nil {
 			a.accessHandler.RegisterRoutes(authedV1, access.RoutePermissions{
-				RequireRead:         access.RequirePermission(a.access, access.PermRolesRead),
-				RequireOptions:      access.RequireAnyPermission(a.access, access.PermUsersRead, access.PermRolesRead),
-				RequireCreate:       access.RequirePermission(a.access, access.PermRolesCreate),
-				RequireUpdate:       access.RequirePermission(a.access, access.PermRolesUpdate),
-				RequireDelete:       access.RequirePermission(a.access, access.PermRolesDelete),
-				RequireMenuRead:     access.RequireAnyPermission(a.access, access.PermMenusRead, access.PermRolesRead),
-				RequireMenuCreate:   access.RequirePermission(a.access, access.PermMenusCreate),
-				RequireMenuUpdate:   access.RequirePermission(a.access, access.PermMenusUpdate),
-				RequireMenuDelete:   access.RequirePermission(a.access, access.PermMenusDelete),
+				RequireRead:         access.RequirePermission(a.permissions, access.PermRolesRead),
+				RequireOptions:      access.RequireAnyPermission(a.permissions, access.PermUsersRead, access.PermRolesRead),
+				RequireCreate:       access.RequirePermission(a.permissions, access.PermRolesCreate),
+				RequireUpdate:       access.RequirePermission(a.permissions, access.PermRolesUpdate),
+				RequireDelete:       access.RequirePermission(a.permissions, access.PermRolesDelete),
+				RequireMenuRead:     access.RequireAnyPermission(a.permissions, access.PermMenusRead, access.PermRolesRead),
+				RequireMenuCreate:   access.RequirePermission(a.permissions, access.PermMenusCreate),
+				RequireMenuUpdate:   access.RequirePermission(a.permissions, access.PermMenusUpdate),
+				RequireMenuDelete:   access.RequirePermission(a.permissions, access.PermMenusDelete),
 				RequireActiveCaller: account.RequireActiveCaller(a.activeCaller),
 			})
 		}
-		if a.auditHandler != nil && a.access != nil {
+		if a.auditHandler != nil && a.permissions != nil {
 			a.auditHandler.RegisterRoutes(
 				authedV1,
-				access.RequirePermission(a.access, access.PermAuditRead),
+				access.RequirePermission(a.permissions, access.PermAuditRead),
 			)
 		}
-		if a.filesHandler != nil && a.access != nil && a.activeCaller != nil {
+		if a.filesHandler != nil && a.permissions != nil && a.activeCaller != nil {
 			a.filesHandler.RegisterRoutes(authedV1, files.RoutePermissions{
-				RequireRead:         access.RequirePermission(a.access, access.PermFilesRead),
-				RequireUpload:       access.RequirePermission(a.access, access.PermFilesUpload),
-				RequireDelete:       access.RequirePermission(a.access, access.PermFilesDelete),
+				RequireRead:         access.RequirePermission(a.permissions, access.PermFilesRead),
+				RequireUpload:       access.RequirePermission(a.permissions, access.PermFilesUpload),
+				RequireDelete:       access.RequirePermission(a.permissions, access.PermFilesDelete),
 				RequireActiveCaller: account.RequireActiveCaller(a.activeCaller),
 			})
 		}
-		if a.dashboardHandler != nil && a.access != nil {
+		if a.dashboardHandler != nil && a.permissions != nil {
 			a.dashboardHandler.RegisterRoutes(
 				authedV1,
-				access.RequirePermission(a.access, access.PermDashboardRead),
+				access.RequirePermission(a.permissions, access.PermDashboardRead),
 			)
 		}
 	}

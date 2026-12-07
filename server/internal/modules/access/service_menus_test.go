@@ -43,7 +43,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("SyncCatalog: %v", err)
 	}
 
-	tree, err := svc.ListMenuTree(t.Context())
+	tree, err := svc.Menus().ListMenuTree(t.Context())
 	if err != nil {
 		t.Fatalf("ListMenuTree: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Root button creation must be rejected with 422 parentId: MENUS_INVALID_PARENT.
-	if _, err := svc.CreateMenu(t.Context(), CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), CreateMenuInput{
 		Type:    MenuTypeButton,
 		Code:    "root_btn",
 		Title:   "Root Button",
@@ -64,7 +64,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Invalid menu code uses ACCESS_INVALID_MENU_CODE; overlong icon uses ACCESS_INVALID_MENU_ICON.
-	if _, err := svc.CreateMenu(t.Context(), CreateMenuInput{
+	if _, err := svc.Menus().CreateMenu(t.Context(), CreateMenuInput{
 		Type:    MenuTypeDirectory,
 		Code:    "1bad",
 		Title:   "Bad Code",
@@ -76,7 +76,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("unexpected field errors: %+v", err)
 	}
 
-	dir, err := svc.CreateMenu(t.Context(), CreateMenuInput{
+	dir, err := svc.Menus().CreateMenu(t.Context(), CreateMenuInput{
 		Type:      MenuTypeDirectory,
 		Code:      "custom_dir",
 		Title:     "Custom Dir",
@@ -89,7 +89,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 
 	// Cannot change childless root directory type to button.
 	btnType := MenuTypeButton
-	if _, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	if _, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID: dir.ID,
 		Type:   &btnType,
 	}); err == nil {
@@ -99,7 +99,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Duplicate code returns 409 MENUS_CODE_CONFLICT.
-	_, err = svc.CreateMenu(t.Context(), CreateMenuInput{
+	_, err = svc.Menus().CreateMenu(t.Context(), CreateMenuInput{
 		Type:    MenuTypeDirectory,
 		Code:    "custom_dir",
 		Title:   "Dup",
@@ -107,7 +107,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	})
 	assertAppErrCode(t, err, ErrCodeMenuCodeConflict)
 
-	page, err := svc.CreateMenu(t.Context(), CreateMenuInput{
+	page, err := svc.Menus().CreateMenu(t.Context(), CreateMenuInput{
 		ParentID:       &dir.ID,
 		Type:           MenuTypeMenu,
 		Code:           "custom_page",
@@ -122,7 +122,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("CreateMenu(page): %v", err)
 	}
 
-	btn, err := svc.CreateMenu(t.Context(), CreateMenuInput{
+	btn, err := svc.Menus().CreateMenu(t.Context(), CreateMenuInput{
 		ParentID:       &page.ID,
 		Type:           MenuTypeButton,
 		Code:           "custom_export_btn",
@@ -135,7 +135,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Moving a button node to root via UpdateMenu(ClearParent) or ReorderMenus must fail with 422 MENUS_INVALID_PARENT.
-	if _, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	if _, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID:      btn.ID,
 		ClearParent: true,
 	}); err == nil {
@@ -143,7 +143,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusUnprocessableEntity || appErr.Fields[0].Message != ErrCodeMenuInvalidParent {
 		t.Fatalf("unexpected ClearParent error on button: %+v", err)
 	}
-	if _, err := svc.ReorderMenus(t.Context(), ReorderMenusInput{
+	if _, err := svc.Menus().ReorderMenus(t.Context(), ReorderMenusInput{
 		Items: []ReorderMenuItem{{ID: btn.ID, ParentID: nil, SortOrder: 1}},
 	}); err == nil {
 		t.Fatal("expected 422 when reordering button to root")
@@ -153,13 +153,13 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 
 	// Changing custom menu code returns 422 ACCESS_MENU_CODE_IMMUTABLE; empty custom title returns 422 ACCESS_INVALID_MENU_TITLE.
 	newCode := "renamed_page"
-	if _, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{MenuID: page.ID, Code: &newCode}); err == nil {
+	if _, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{MenuID: page.ID, Code: &newCode}); err == nil {
 		t.Fatal("expected 422 when changing custom menu code")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusUnprocessableEntity || appErr.Fields[0].Message != ErrCodeMenuCodeImmutable {
 		t.Fatalf("unexpected custom menu code error: %+v", err)
 	}
 	emptyTitle := "   "
-	if _, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{MenuID: page.ID, Title: &emptyTitle}); err == nil {
+	if _, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{MenuID: page.ID, Title: &emptyTitle}); err == nil {
 		t.Fatal("expected 422 for blank custom menu title")
 	} else if appErr, ok := apperr.As(err); !ok || appErr.Status != http.StatusUnprocessableEntity || appErr.Fields[0].Message != ErrCodeInvalidMenuTitle {
 		t.Fatalf("unexpected blank title error: %+v", err)
@@ -168,14 +168,14 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	// System menu code modification returns 409 MENUS_SYSTEM_IMMUTABLE.
 	sysMenu := tree[0]
 	hackedCode := "hacked_dir"
-	_, err = svc.UpdateMenu(t.Context(), UpdateMenuInput{MenuID: sysMenu.ID, Code: &hackedCode})
+	_, err = svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{MenuID: sysMenu.ID, Code: &hackedCode})
 	assertAppErrCode(t, err, ErrCodeMenuSystemImmutable)
 
 	// Editing a system menu while passing its default translated title keeps Title="" (bilingual preserved),
 	// while explicit custom title overrides and empty string resets back to Title="".
 	zhGeneral := bundle.Translate(i18n.LangZhCN, sysMenu.TitleKey, nil)
 	newIcon := "FolderKanban"
-	preserved, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	preserved, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID: sysMenu.ID,
 		Title:  &zhGeneral,
 		Icon:   &newIcon,
@@ -188,7 +188,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	customSysTitle := "Workspace"
-	overridden, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	overridden, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID: sysMenu.ID,
 		Title:  &customSysTitle,
 	})
@@ -196,7 +196,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("UpdateMenu(system custom title) = %+v, err = %v", overridden, err)
 	}
 	resetTitle := ""
-	restored, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	restored, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID: sysMenu.ID,
 		Title:  &resetTitle,
 	})
@@ -205,13 +205,13 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// Cannot delete directory while it still has children.
-	assertAppErrCode(t, svc.DeleteMenu(t.Context(), DeleteMenuInput{MenuID: dir.ID}), ErrCodeMenuHasChildren)
+	assertAppErrCode(t, svc.Menus().DeleteMenu(t.Context(), DeleteMenuInput{MenuID: dir.ID}), ErrCodeMenuHasChildren)
 
 	// Cannot delete system menu.
-	assertAppErrCode(t, svc.DeleteMenu(t.Context(), DeleteMenuInput{MenuID: tree[0].ID}), ErrCodeMenuSystemImmutable)
+	assertAppErrCode(t, svc.Menus().DeleteMenu(t.Context(), DeleteMenuInput{MenuID: tree[0].ID}), ErrCodeMenuSystemImmutable)
 
 	// Cannot reparent dir under its own child (cycle).
-	_, err = svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	_, err = svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID:   dir.ID,
 		ParentID: &page.ID,
 	})
@@ -219,7 +219,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 
 	// Changing button type to directory under a menu parent attributes error to "type".
 	dirType := MenuTypeDirectory
-	if _, err := svc.UpdateMenu(t.Context(), UpdateMenuInput{
+	if _, err := svc.Menus().UpdateMenu(t.Context(), UpdateMenuInput{
 		MenuID: btn.ID,
 		Type:   &dirType,
 	}); err == nil {
@@ -229,7 +229,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// ReorderMenus rejects duplicate IDs with ACCESS_DUPLICATE_MENU_ID.
-	if _, err := svc.ReorderMenus(t.Context(), ReorderMenusInput{
+	if _, err := svc.Menus().ReorderMenus(t.Context(), ReorderMenusInput{
 		Items: []ReorderMenuItem{
 			{ID: dir.ID, SortOrder: 1},
 			{ID: dir.ID, SortOrder: 2},
@@ -241,7 +241,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 	}
 
 	// User without dashboard:read sees pruned tree.
-	viewerRole, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	viewerRole, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "custom_viewer",
 		Name:        "Custom Viewer",
 		Permissions: []string{PermUsersRead},
@@ -250,11 +250,11 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("CreateRole: %v", err)
 	}
 	userID := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), userID, viewerRole.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), userID, viewerRole.Code); err != nil {
 		t.Fatalf("AssignRoleByCode: %v", err)
 	}
 
-	userTree, err := svc.ListUserMenuTree(t.Context(), userID)
+	userTree, err := svc.Menus().ListUserMenuTree(t.Context(), userID)
 	if err != nil {
 		t.Fatalf("ListUserMenuTree: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestMenuTreeLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("expected 2 visible directories for viewer, got %d", len(userTree))
 	}
 
-	reordered, err := svc.ReorderMenus(t.Context(), ReorderMenusInput{
+	reordered, err := svc.Menus().ReorderMenus(t.Context(), ReorderMenusInput{
 		Items: []ReorderMenuItem{{ID: dir.ID, ParentID: nil, SortOrder: 1}},
 	})
 	if err != nil {
@@ -317,10 +317,10 @@ func TestMenuHTTPRoutesContract(t *testing.T) {
 	adminUser := uuid.Must(uuid.NewV7())
 	rolesReadOnlyUser := uuid.Must(uuid.NewV7())
 	noPermUser := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), adminUser, RoleCodeSuperAdmin); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), adminUser, RoleCodeSuperAdmin); err != nil {
 		t.Fatalf("AssignRoleByCode: %v", err)
 	}
-	rolesReader, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	rolesReader, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "roles_only",
 		Name:        "Roles Only",
 		Permissions: []string{PermRolesRead},
@@ -328,7 +328,7 @@ func TestMenuHTTPRoutesContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole(roles_only): %v", err)
 	}
-	if err := svc.AssignRoleByCode(t.Context(), rolesReadOnlyUser, rolesReader.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), rolesReadOnlyUser, rolesReader.Code); err != nil {
 		t.Fatalf("AssignRoleByCode(rolesReadOnlyUser): %v", err)
 	}
 
@@ -356,16 +356,16 @@ func TestMenuHTTPRoutesContract(t *testing.T) {
 		c.Next()
 	})
 
-	NewHandler(svc, bundle).RegisterRoutes(api, RoutePermissions{
-		RequireRead:         RequirePermission(svc, PermRolesRead),
-		RequireOptions:      RequireAnyPermission(svc, PermUsersRead, PermRolesRead),
-		RequireCreate:       RequirePermission(svc, PermRolesCreate),
-		RequireUpdate:       RequirePermission(svc, PermRolesUpdate),
-		RequireDelete:       RequirePermission(svc, PermRolesDelete),
-		RequireMenuRead:     RequireAnyPermission(svc, PermMenusRead, PermRolesRead),
-		RequireMenuCreate:   RequirePermission(svc, PermMenusCreate),
-		RequireMenuUpdate:   RequirePermission(svc, PermMenusUpdate),
-		RequireMenuDelete:   RequirePermission(svc, PermMenusDelete),
+	NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(api, RoutePermissions{
+		RequireRead:         RequirePermission(svc.Authorization(), PermRolesRead),
+		RequireOptions:      RequireAnyPermission(svc.Authorization(), PermUsersRead, PermRolesRead),
+		RequireCreate:       RequirePermission(svc.Authorization(), PermRolesCreate),
+		RequireUpdate:       RequirePermission(svc.Authorization(), PermRolesUpdate),
+		RequireDelete:       RequirePermission(svc.Authorization(), PermRolesDelete),
+		RequireMenuRead:     RequireAnyPermission(svc.Authorization(), PermMenusRead, PermRolesRead),
+		RequireMenuCreate:   RequirePermission(svc.Authorization(), PermMenusCreate),
+		RequireMenuUpdate:   RequirePermission(svc.Authorization(), PermMenusUpdate),
+		RequireMenuDelete:   RequirePermission(svc.Authorization(), PermMenusDelete),
 		RequireActiveCaller: func(c *gin.Context) { c.Next() },
 	})
 

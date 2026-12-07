@@ -617,7 +617,7 @@ func TestGetUserAccessCachesAndDefersInvalidationUntilCommit(t *testing.T) {
 	userID := uuid.Must(uuid.NewV7())
 
 	// Prime cache with empty permissions.
-	ua, err := svc.GetUserAccess(t.Context(), userID)
+	ua, err := svc.Authorization().GetUserAccess(t.Context(), userID)
 	if err != nil {
 		t.Fatalf("GetUserAccess() error = %v", err)
 	}
@@ -629,7 +629,7 @@ func TestGetUserAccessCachesAndDefersInvalidationUntilCommit(t *testing.T) {
 	}
 
 	// Second call hits cache without touching store.
-	if _, err := svc.GetUserAccess(t.Context(), userID); err != nil {
+	if _, err := svc.Authorization().GetUserAccess(t.Context(), userID); err != nil {
 		t.Fatalf("cached GetUserAccess() error = %v", err)
 	}
 	if s.listPermsCalls != 1 {
@@ -638,7 +638,7 @@ func TestGetUserAccessCachesAndDefersInvalidationUntilCommit(t *testing.T) {
 
 	// Inside an outer transaction, cache must stay intact until outer tx commits.
 	err = database.WithSimulatedTx(t.Context(), func(outerCtx context.Context) error {
-		if assignErr := svc.AssignRoleByCode(outerCtx, userID, RoleCodeSuperAdmin); assignErr != nil {
+		if assignErr := svc.Roles().AssignRoleByCode(outerCtx, userID, RoleCodeSuperAdmin); assignErr != nil {
 			return assignErr
 		}
 		if _, getErr := mem.Get(t.Context(), userCacheKey(userID)); getErr != nil {
@@ -651,7 +651,7 @@ func TestGetUserAccessCachesAndDefersInvalidationUntilCommit(t *testing.T) {
 	}
 
 	// After outer tx commits, cache is evicted and HasPermission reads fresh permissions.
-	ok, err := svc.HasPermission(t.Context(), userID, PermUsersDelete)
+	ok, err := svc.Authorization().HasPermission(t.Context(), userID, PermUsersDelete)
 	if err != nil {
 		t.Fatalf("HasPermission() error = %v", err)
 	}
@@ -690,7 +690,7 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 	}
 
 	// Create role deduplicates permissions and records audit.
-	created, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	created, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:          "Ops_Viewer",
 		Name:          "Operations Viewer",
 		Description:   "Read-only operations access",
@@ -712,14 +712,14 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 	}
 
 	// Duplicate role code returns 409 ROLES_CODE_CONFLICT.
-	_, err = svc.CreateRole(t.Context(), CreateRoleInput{
+	_, err = svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code: "ops_viewer",
 		Name: "Duplicate",
 	})
 	assertAppErrCode(t, err, ErrCodeRoleCodeConflict)
 
 	// Unknown permission code returns 422 VALIDATION_FAILED.
-	_, err = svc.CreateRole(t.Context(), CreateRoleInput{
+	_, err = svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "bad_perm_role",
 		Name:        "Bad Perm",
 		Permissions: []string{"nonexistent:read"},
@@ -728,10 +728,10 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 
 	// Assign custom role to a user and warm permission cache.
 	memberID := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), memberID, "ops_viewer"); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), memberID, "ops_viewer"); err != nil {
 		t.Fatalf("AssignRoleByCode() error = %v", err)
 	}
-	hasUpdate, err := svc.HasPermission(t.Context(), memberID, PermUsersUpdate)
+	hasUpdate, err := svc.Authorization().HasPermission(t.Context(), memberID, PermUsersUpdate)
 	if err != nil || hasUpdate {
 		t.Fatalf("before update HasPermission(users:update) = %v, err = %v; want false", hasUpdate, err)
 	}
@@ -739,7 +739,7 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 	// Updating permissions invalidates affected user's cache after commit.
 	nextPerms := []string{PermDashboardRead, PermUsersRead, PermUsersUpdate}
 	nextName := "Operations Editor"
-	updated, err := svc.UpdateRole(t.Context(), UpdateRoleInput{
+	updated, err := svc.Roles().UpdateRole(t.Context(), UpdateRoleInput{
 		RoleID:      created.ID,
 		Name:        &nextName,
 		Permissions: &nextPerms,
@@ -751,24 +751,24 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 	if updated.Name != nextName || len(updated.Permissions) != 3 {
 		t.Fatalf("unexpected updated role: %+v", updated)
 	}
-	hasUpdate, err = svc.HasPermission(t.Context(), memberID, PermUsersUpdate)
+	hasUpdate, err = svc.Authorization().HasPermission(t.Context(), memberID, PermUsersUpdate)
 	if err != nil || !hasUpdate {
 		t.Fatalf("after update HasPermission(users:update) = %v, err = %v; want true", hasUpdate, err)
 	}
 
 	// Role in use cannot be deleted.
-	err = svc.DeleteRole(t.Context(), DeleteRoleInput{RoleID: created.ID, ActorID: &actorID})
+	err = svc.Roles().DeleteRole(t.Context(), DeleteRoleInput{RoleID: created.ID, ActorID: &actorID})
 	assertAppErrCode(t, err, ErrCodeRoleInUse)
 
 	// Built-in system role cannot be modified or deleted.
 	superAdminID := s.rolesByCode[RoleCodeSuperAdmin]
-	_, err = svc.UpdateRole(t.Context(), UpdateRoleInput{RoleID: superAdminID, Name: &nextName})
+	_, err = svc.Roles().UpdateRole(t.Context(), UpdateRoleInput{RoleID: superAdminID, Name: &nextName})
 	assertAppErrCode(t, err, ErrCodeRoleSystemImmutable)
-	err = svc.DeleteRole(t.Context(), DeleteRoleInput{RoleID: superAdminID})
+	err = svc.Roles().DeleteRole(t.Context(), DeleteRoleInput{RoleID: superAdminID})
 	assertAppErrCode(t, err, ErrCodeRoleSystemImmutable)
 
 	// Localized search matches super_admin by translated Chinese name.
-	res, err := svc.ListRoles(t.Context(), RoleListFilter{
+	res, err := svc.Roles().ListRoles(t.Context(), RoleListFilter{
 		Pagination: pagination.Normalize(1, 20),
 		Q:          bundle.Translate(i18n.LangZhCN, "ACCESS_ROLE_SUPER_ADMIN_NAME", nil),
 	})
@@ -780,17 +780,17 @@ func TestRoleCRUDInvariantsAndCacheInvalidation(t *testing.T) {
 	}
 
 	// Unused custom role can be deleted.
-	unused, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	unused, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code: "temp_auditor",
 		Name: "Temp Auditor",
 	})
 	if err != nil {
 		t.Fatalf("CreateRole(temp_auditor) error = %v", err)
 	}
-	if err := svc.DeleteRole(t.Context(), DeleteRoleInput{RoleID: unused.ID, ActorID: &actorID}); err != nil {
+	if err := svc.Roles().DeleteRole(t.Context(), DeleteRoleInput{RoleID: unused.ID, ActorID: &actorID}); err != nil {
 		t.Fatalf("DeleteRole(temp_auditor) error = %v", err)
 	}
-	_, err = svc.GetRole(t.Context(), unused.ID)
+	_, err = svc.Roles().GetRole(t.Context(), unused.ID)
 	assertAppErrCode(t, err, ErrCodeRoleNotFound)
 }
 
@@ -883,7 +883,7 @@ func TestGetUserAccessPreventsStaleWriteBackOnConcurrentInvalidate(t *testing.T)
 		t.Fatalf("SyncCatalog() error = %v", err)
 	}
 
-	role, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	role, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "temp_editor",
 		Name:        "Temp Editor",
 		Permissions: []string{PermUsersRead, PermUsersDelete},
@@ -893,7 +893,7 @@ func TestGetUserAccessPreventsStaleWriteBackOnConcurrentInvalidate(t *testing.T)
 	}
 
 	userID := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
 		t.Fatalf("AssignRoleByCode() error = %v", err)
 	}
 
@@ -907,14 +907,14 @@ func TestGetUserAccessPreventsStaleWriteBackOnConcurrentInvalidate(t *testing.T)
 
 	readDone := make(chan error, 1)
 	go func() {
-		_, gErr := svc.GetUserAccess(t.Context(), userID)
+		_, gErr := svc.Authorization().GetUserAccess(t.Context(), userID)
 		readDone <- gErr
 	}()
 
 	<-readEntered
 	// While the slow reader already observed old permissions, revoke users:delete and commit.
 	nextPerms := []string{PermUsersRead}
-	if _, err := svc.UpdateRole(t.Context(), UpdateRoleInput{
+	if _, err := svc.Roles().UpdateRole(t.Context(), UpdateRoleInput{
 		RoleID:      role.ID,
 		Permissions: &nextPerms,
 	}); err != nil {
@@ -927,7 +927,7 @@ func TestGetUserAccessPreventsStaleWriteBackOnConcurrentInvalidate(t *testing.T)
 	}
 
 	// Stale write-back must have been skipped, so subsequent HasPermission reflects revoked users:delete.
-	canDelete, err := svc.HasPermission(t.Context(), userID, PermUsersDelete)
+	canDelete, err := svc.Authorization().HasPermission(t.Context(), userID, PermUsersDelete)
 	if err != nil {
 		t.Fatalf("HasPermission() error = %v", err)
 	}
@@ -959,7 +959,7 @@ func TestRevocationAppliesWhenCacheDeleteFails(t *testing.T) {
 	if err := svc.SyncCatalog(t.Context()); err != nil {
 		t.Fatalf("SyncCatalog() error = %v", err)
 	}
-	role, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	role, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "flaky_editor",
 		Name:        "Flaky Editor",
 		Permissions: []string{PermUsersRead, PermUsersDelete},
@@ -968,10 +968,10 @@ func TestRevocationAppliesWhenCacheDeleteFails(t *testing.T) {
 		t.Fatalf("CreateRole() error = %v", err)
 	}
 	userID := uuid.Must(uuid.NewV7())
-	if err := svc.AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
+	if err := svc.Roles().AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
 		t.Fatalf("AssignRoleByCode() error = %v", err)
 	}
-	if ok, _ := svc.HasPermission(t.Context(), userID, PermUsersDelete); !ok {
+	if ok, _ := svc.Authorization().HasPermission(t.Context(), userID, PermUsersDelete); !ok {
 		t.Fatal("expected users:delete before revocation")
 	}
 	if _, err := mem.Get(t.Context(), userCacheKey(userID)); err != nil {
@@ -979,13 +979,13 @@ func TestRevocationAppliesWhenCacheDeleteFails(t *testing.T) {
 	}
 
 	nextPerms := []string{PermUsersRead}
-	if _, err := svc.UpdateRole(t.Context(), UpdateRoleInput{RoleID: role.ID, Permissions: &nextPerms}); err != nil {
+	if _, err := svc.Roles().UpdateRole(t.Context(), UpdateRoleInput{RoleID: role.ID, Permissions: &nextPerms}); err != nil {
 		t.Fatalf("UpdateRole() error = %v", err)
 	}
 	if _, err := mem.Get(t.Context(), userCacheKey(userID)); err != nil {
 		t.Fatalf("test precondition: stale entry should survive the failed delete, got %v", err)
 	}
-	if ok, err := svc.HasPermission(t.Context(), userID, PermUsersDelete); err != nil || ok {
+	if ok, err := svc.Authorization().HasPermission(t.Context(), userID, PermUsersDelete); err != nil || ok {
 		t.Fatalf("HasPermission(users:delete) after revocation = (%v, %v), want false", ok, err)
 	}
 }
@@ -1012,7 +1012,7 @@ func TestUserAccessCacheConsistentAcrossInstances(t *testing.T) {
 	if err := a.SyncCatalog(t.Context()); err != nil {
 		t.Fatalf("SyncCatalog() error = %v", err)
 	}
-	role, err := b.CreateRole(t.Context(), CreateRoleInput{
+	role, err := b.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "shared_editor",
 		Name:        "Shared Editor",
 		Permissions: []string{PermUsersRead, PermUsersDelete},
@@ -1021,15 +1021,15 @@ func TestUserAccessCacheConsistentAcrossInstances(t *testing.T) {
 		t.Fatalf("CreateRole() error = %v", err)
 	}
 	userID := uuid.Must(uuid.NewV7())
-	if err := b.AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
+	if err := b.Roles().AssignRoleByCode(t.Context(), userID, role.Code); err != nil {
 		t.Fatalf("AssignRoleByCode() error = %v", err)
 	}
 
 	// Warm the shared cache through A, then invalidate through B: A's next read must miss and reload.
-	if ok, _ := a.HasPermission(t.Context(), userID, PermUsersDelete); !ok {
+	if ok, _ := a.Authorization().HasPermission(t.Context(), userID, PermUsersDelete); !ok {
 		t.Fatal("expected users:delete before revocation")
 	}
-	b.InvalidateUserCache(t.Context(), userID)
+	b.Authorization().cache.invalidateUserCache(t.Context(), userID)
 	if srv.Exists("t:" + userCacheKey(userID)) {
 		t.Fatal("instance B invalidation did not clear the shared cache entry")
 	}
@@ -1043,12 +1043,12 @@ func TestUserAccessCacheConsistentAcrossInstances(t *testing.T) {
 	}
 	readDone := make(chan error, 1)
 	go func() {
-		_, gErr := a.GetUserAccess(t.Context(), userID)
+		_, gErr := a.Authorization().GetUserAccess(t.Context(), userID)
 		readDone <- gErr
 	}()
 	<-readEntered
 	nextPerms := []string{PermUsersRead}
-	if _, err := b.UpdateRole(t.Context(), UpdateRoleInput{RoleID: role.ID, Permissions: &nextPerms}); err != nil {
+	if _, err := b.Roles().UpdateRole(t.Context(), UpdateRoleInput{RoleID: role.ID, Permissions: &nextPerms}); err != nil {
 		t.Fatalf("UpdateRole() error = %v", err)
 	}
 	close(resumeRead)
@@ -1057,7 +1057,7 @@ func TestUserAccessCacheConsistentAcrossInstances(t *testing.T) {
 	}
 
 	for name, inst := range map[string]*Service{"a": a, "b": b} {
-		canDelete, err := inst.HasPermission(t.Context(), userID, PermUsersDelete)
+		canDelete, err := inst.Authorization().HasPermission(t.Context(), userID, PermUsersDelete)
 		if err != nil {
 			t.Fatalf("instance %s HasPermission() error = %v", name, err)
 		}
@@ -1085,15 +1085,15 @@ func TestListRolesSortByNameUsesLocalizedSystemRoleName(t *testing.T) {
 	if err := svc.SyncCatalog(t.Context()); err != nil {
 		t.Fatalf("SyncCatalog() error = %v", err)
 	}
-	if _, err := svc.CreateRole(t.Context(), CreateRoleInput{Code: "alpha", Name: "Alpha Role"}); err != nil {
+	if _, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{Code: "alpha", Name: "Alpha Role"}); err != nil {
 		t.Fatalf("CreateRole(alpha) error = %v", err)
 	}
-	if _, err := svc.CreateRole(t.Context(), CreateRoleInput{Code: "zeta", Name: "Zeta Role"}); err != nil {
+	if _, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{Code: "zeta", Name: "Zeta Role"}); err != nil {
 		t.Fatalf("CreateRole(zeta) error = %v", err)
 	}
 
 	enCtx := i18n.WithLocale(t.Context(), i18n.LangEnUS)
-	resAsc, err := svc.ListRoles(enCtx, RoleListFilter{
+	resAsc, err := svc.Roles().ListRoles(enCtx, RoleListFilter{
 		Pagination: pagination.Normalize(1, 20),
 		Sort:       "name",
 		Order:      "asc",
@@ -1118,13 +1118,13 @@ func TestRoleValidationRejectsNulAndInvalidUTF8AndNonNilEmptySlices(t *testing.T
 		t.Fatalf("SyncCatalog() error = %v", err)
 	}
 
-	if _, err := svc.ListRoles(t.Context(), RoleListFilter{Q: "bad\x00query"}); err == nil {
+	if _, err := svc.Roles().ListRoles(t.Context(), RoleListFilter{Q: "bad\x00query"}); err == nil {
 		t.Fatal("expected 422 for NUL byte in ListRoles.Q")
 	} else {
 		assertAppErrCode(t, err, apperr.CodeValidationFailed)
 	}
 
-	if _, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	if _, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code:        "valid_code",
 		Name:        "Bad\x00Name",
 		Description: "Bad\xffDesc",
@@ -1134,7 +1134,7 @@ func TestRoleValidationRejectsNulAndInvalidUTF8AndNonNilEmptySlices(t *testing.T
 		assertAppErrCode(t, err, apperr.CodeValidationFailed)
 	}
 
-	created, err := svc.CreateRole(t.Context(), CreateRoleInput{
+	created, err := svc.Roles().CreateRole(t.Context(), CreateRoleInput{
 		Code: "clean_role",
 		Name: "Clean Role",
 	})
@@ -1142,7 +1142,7 @@ func TestRoleValidationRejectsNulAndInvalidUTF8AndNonNilEmptySlices(t *testing.T
 		t.Fatalf("CreateRole(clean_role) error = %v", err)
 	}
 	badDesc := "bad\x00desc"
-	if _, err := svc.UpdateRole(t.Context(), UpdateRoleInput{
+	if _, err := svc.Roles().UpdateRole(t.Context(), UpdateRoleInput{
 		RoleID:      created.ID,
 		Description: &badDesc,
 	}); err == nil {
@@ -1151,18 +1151,18 @@ func TestRoleValidationRejectsNulAndInvalidUTF8AndNonNilEmptySlices(t *testing.T
 		assertAppErrCode(t, err, apperr.CodeValidationFailed)
 	}
 
-	idsByIDs, err := svc.ListUserIDsByRoleIDs(t.Context(), []uuid.UUID{created.ID})
+	idsByIDs, err := svc.Roles().ListUserIDsByRoleIDs(t.Context(), []uuid.UUID{created.ID})
 	if err != nil || idsByIDs == nil || len(idsByIDs) != 0 {
 		t.Fatalf("ListUserIDsByRoleIDs empty = (%#v, %v), want non-nil empty slice", idsByIDs, err)
 	}
-	idsByCode, err := svc.ListUserIDsByRoleCode(t.Context(), created.Code)
+	idsByCode, err := svc.Roles().ListUserIDsByRoleCode(t.Context(), created.Code)
 	if err != nil || idsByCode == nil || len(idsByCode) != 0 {
 		t.Fatalf("ListUserIDsByRoleCode empty = (%#v, %v), want non-nil empty slice", idsByCode, err)
 	}
 
 	// Nil TxRunner must fail closed with 500 INTERNAL_ERROR on write paths.
 	nilTxSvc := newServiceWithStore(s, ServiceDeps{})
-	_, err = nilTxSvc.CreateRole(t.Context(), CreateRoleInput{Code: "nil_tx_role", Name: "Nil Tx Role"})
+	_, err = nilTxSvc.Roles().CreateRole(t.Context(), CreateRoleInput{Code: "nil_tx_role", Name: "Nil Tx Role"})
 	assertAppErrCode(t, err, apperr.CodeInternal)
 
 	// Empty ActorUsername falls back to authctx.IdentityFromContext for audit attribution.
@@ -1177,7 +1177,7 @@ func TestRoleValidationRejectsNulAndInvalidUTF8AndNonNilEmptySlices(t *testing.T
 		UserID:   actorID,
 		Username: "ctx_admin",
 	})
-	if _, err := auditSvc.CreateRole(ctxWithIdentity, CreateRoleInput{
+	if _, err := auditSvc.Roles().CreateRole(ctxWithIdentity, CreateRoleInput{
 		Code:    "ctx_fallback_role",
 		Name:    "Ctx Fallback Role",
 		ActorID: &actorID,
