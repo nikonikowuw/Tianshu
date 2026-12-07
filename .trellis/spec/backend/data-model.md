@@ -31,7 +31,8 @@
 | 模块        | 拥有表                                                               | 说明                                                   |
 | ----------- | -------------------------------------------------------------------- | ------------------------------------------------------ |
 | `account`   | `users`、`user_sessions`、`refresh_token_history`                    | 统一账户生命周期、认证、Refresh 轮换重放检测、会话、用户管理与个人中心 |
-| `access`    | `roles`、`permissions`、`user_roles`、`role_permissions`、`menus`    | 角色、权限目录、关联绑定与动态菜单树                   |
+| `access`    | `roles`、`permissions`、`user_roles`、`role_permissions`             | 角色、权限目录与关联绑定                               |
+| `navigation` | `menus`                                                           | 动态菜单树；只消费有效权限用于筛选导航                  |
 | `audit`     | `audit_logs`                                                         | 只写/只读审计（Layer 0 横切底座）                      |
 | `files`     | `files`                                                              | 通用文件与头像资产元数据及对象存储（Layer 1 基础能力） |
 | `dashboard` | 无                                                                   | 只读聚合，不拥有写表                                   |
@@ -39,7 +40,7 @@
 
 规则：
 
-- 写操作只能由拥有表的模块 `Service` 完成；跨模块通过 `deps.go` 接口 + `TxManager.WithinTx` 组合。
+- 写操作只能由拥有表的模块服务能力完成；跨模块通过 `deps.go` 接口 + `TxManager.WithinTx` 组合。
 - 跨模块读聚合（Dashboard）只读，不更新其他模块的表；复杂聚合用只读查询/视图，并明确归属。
 - `setup` 是纯跨模块编排模块，省略 `queries.sql`/`store.go`/`dbgen`；`dashboard` 是只读聚合读模型，不拥有写表，但保留只读 `queries.sql`/`store.go`/`dbgen`（这是对固定模块模板的显式例外）。
 
@@ -77,7 +78,7 @@
 
 - `PK(user_id, role_id)`；`user_id`/`role_id` 均 `ON DELETE CASCADE`。
 - 额外索引 `idx_user_roles_role_id`，支持按角色反查用户。
-- 分配/移除角色必须走 access 模块 Service，并失效用户权限缓存。
+- 分配/移除角色必须走 `access` 的角色能力，并失效用户权限缓存。
 
 ### role_permissions
 

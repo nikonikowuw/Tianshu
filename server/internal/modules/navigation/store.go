@@ -1,4 +1,4 @@
-package access
+package navigation
 
 import (
 	"context"
@@ -6,10 +6,69 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
-	"tianshu/internal/modules/access/internal/dbgen"
+	"tianshu/internal/modules/navigation/internal/dbgen"
+	"tianshu/internal/platform/database"
 )
+
+const (
+	pgCodeForeignKeyViolation = "23503"
+	pgCodeUniqueViolation     = "23505"
+)
+
+type menuStore interface {
+	EnsureSystemMenu(ctx context.Context, id uuid.UUID, parentID *uuid.UUID, def SystemMenuDef) (uuid.UUID, error)
+	ListMenus(ctx context.Context) ([]Menu, error)
+	GetMenuByID(ctx context.Context, id uuid.UUID) (Menu, error)
+	GetMenuByIDForUpdate(ctx context.Context, id uuid.UUID) (Menu, error)
+	CreateMenu(ctx context.Context, rec createMenuRecord) (Menu, error)
+	UpdateMenu(ctx context.Context, rec updateMenuRecord) (Menu, error)
+	UpdateMenuOrder(ctx context.Context, id uuid.UUID, parentID *uuid.UUID, sortOrder int32, actorID *uuid.UUID) error
+	CountMenuChildren(ctx context.Context, id uuid.UUID) (int64, error)
+	DeleteMenu(ctx context.Context, id uuid.UUID) error
+}
+
+type pgStore struct {
+	pool *pgxpool.Pool
+}
+
+var _ menuStore = (*pgStore)(nil)
+
+func newStore(pool *pgxpool.Pool) *pgStore {
+	return &pgStore{pool: pool}
+}
+
+func (s *pgStore) queries(ctx context.Context) *dbgen.Queries {
+	return dbgen.New(database.Executor(ctx, s.pool))
+}
+
+func nullUUIDToPtr(val uuid.NullUUID) *uuid.UUID {
+	if !val.Valid {
+		return nil
+	}
+	id := val.UUID
+	return &id
+}
+
+func ptrToNullUUID(val *uuid.UUID) uuid.NullUUID {
+	if val == nil || *val == uuid.Nil {
+		return uuid.NullUUID{}
+	}
+	return uuid.NullUUID{UUID: *val, Valid: true}
+}
+
+func isUniqueViolation(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgCodeUniqueViolation && pgErr.ConstraintName == constraint
+}
+
+func isForeignKeyViolation(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgCodeForeignKeyViolation && pgErr.ConstraintName == constraint
+}
 
 type createMenuRecord struct {
 	ID             uuid.UUID

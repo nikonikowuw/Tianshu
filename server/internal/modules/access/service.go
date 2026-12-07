@@ -28,7 +28,6 @@ type Service struct {
 	tx            TxRunner
 	roles         RoleService
 	authorization *AuthorizationService
-	menus         MenuService
 }
 
 // NewService creates a new access Service backed by PostgreSQL.
@@ -61,13 +60,6 @@ func newServiceWithStore(s accessStores, d ServiceDeps) *Service {
 			i18n:                  d.I18n,
 			invalidateAfterCommit: cached.scheduleCacheInvalidate,
 		},
-		menus: MenuService{
-			mutationSupport: mutations,
-			store:           s,
-			getUserAccess:   authorization.GetUserAccess,
-			i18n:            d.I18n,
-			log:             log,
-		},
 	}
 }
 
@@ -77,10 +69,7 @@ func (s *Service) Roles() *RoleService { return &s.roles }
 // Authorization returns the read-only authorization capability.
 func (s *Service) Authorization() *AuthorizationService { return s.authorization }
 
-// Menus returns the menu management and navigation capability.
-func (s *Service) Menus() *MenuService { return &s.menus }
-
-// SyncCatalog synchronizes permissions, system role grants and menus atomically.
+// SyncCatalog synchronizes permissions and system role grants atomically.
 func (s *Service) SyncCatalog(ctx context.Context) error {
 	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		// Serialize concurrent instance startups so catalog upserts never interleave.
@@ -93,14 +82,11 @@ func (s *Service) SyncCatalog(ctx context.Context) error {
 				return apperr.Internal(fmt.Errorf("upsert permission %s: %w", p.Code, err))
 			}
 		}
-		if err := s.roles.syncSystemRoles(txCtx, perms); err != nil {
-			return err
-		}
-		return s.menus.syncSystemMenus(txCtx)
+		return s.roles.syncSystemRoles(txCtx, perms)
 	})
 }
 
-// mutationSupport keeps audit entries in the same transaction as role and menu writes.
+// mutationSupport keeps audit entries in the same transaction as role writes.
 type mutationSupport struct {
 	tx    TxRunner
 	audit auditlog.Recorder

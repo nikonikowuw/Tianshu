@@ -89,6 +89,12 @@ func (s *AuthorizationService) GetUserAccess(ctx context.Context, userID uuid.UU
 	return result, nil
 }
 
+// PermissionCodes returns effective permission codes without exposing role data.
+func (s *AuthorizationService) PermissionCodes(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	ua, err := s.GetUserAccess(ctx, userID)
+	return ua.Permissions, err
+}
+
 // HasPermission reports whether userID currently holds permissionCode.
 func (s *AuthorizationService) HasPermission(ctx context.Context, userID uuid.UUID, permissionCode string) (bool, error) {
 	ua, err := s.GetUserAccess(ctx, userID)

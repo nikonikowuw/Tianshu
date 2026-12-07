@@ -1,18 +1,22 @@
-package access
+package navigation
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"tianshu/internal/platform/database"
 	"tianshu/internal/platform/i18n"
 	"tianshu/internal/shared/apperr"
+	"tianshu/internal/shared/auditlog"
+	"tianshu/internal/shared/authctx"
 	"tianshu/internal/shared/query"
 )
 
@@ -26,21 +30,56 @@ const (
 	auditActionMenuReorder = "menu.reorder"
 	auditActionMenuDelete  = "menu.delete"
 
+	minMenuCodeLen      = 2
+	maxMenuCodeLen      = 64
+	menuCodeRegexSource = `^[a-z][a-z0-9_-]{1,63}$`
+	auditStatusSuccess  = "success"
+
 	maxMenuTitleRunes = 100
 	maxMenuPathLen    = 255
 	maxMenuIconLen    = 64
 )
 
-// MenuService manages menus and reads effective permissions to filter user navigation.
-type MenuService struct {
-	mutationSupport
-	store         menuStore
-	getUserAccess func(context.Context, uuid.UUID) (UserAccess, error)
-	i18n          *i18n.Bundle
-	log           *slog.Logger
+var menuCodePattern = regexp.MustCompile(menuCodeRegexSource)
+
+// Service owns menu writes and filters user navigation using read-only permissions.
+type Service struct {
+	store            menuStore
+	tx               TxRunner
+	audit            auditlog.Recorder
+	i18n             *i18n.Bundle
+	log              *slog.Logger
+	permissionCodes  func(context.Context, uuid.UUID) ([]string, error)
+	isPermissionCode func(string) bool
 }
 
-func (s *MenuService) syncSystemMenus(ctx context.Context) error {
+// NewService constructs the PostgreSQL-backed navigation service.
+func NewService(pool *pgxpool.Pool, deps ServiceDeps) *Service {
+	if deps.Tx == nil && pool != nil {
+		deps.Tx = database.NewTxManager(pool)
+	}
+	return newServiceWithStore(newStore(pool), deps)
+}
+
+func newServiceWithStore(store menuStore, deps ServiceDeps) *Service {
+	if deps.Log == nil {
+		deps.Log = slog.Default()
+	}
+	return &Service{
+		store: store, tx: deps.Tx, audit: deps.Audit, i18n: deps.I18n, log: deps.Log,
+		permissionCodes: deps.PermissionCodes, isPermissionCode: deps.IsPermissionCode,
+	}
+}
+
+// SyncSystemMenus seeds menus inside the caller's existing startup transaction.
+func (s *Service) SyncSystemMenus(ctx context.Context) error {
+	if !database.InTx(ctx) {
+		return apperr.Internal(errors.New("navigation service: system menu sync requires a transaction"))
+	}
+	return s.seedSystemMenus(ctx)
+}
+
+func (s *Service) seedSystemMenus(ctx context.Context) error {
 	idByCode := make(map[string]uuid.UUID)
 	for _, def := range SystemMenus() {
 		newID, err := uuid.NewV7()
@@ -63,7 +102,7 @@ func (s *MenuService) syncSystemMenus(ctx context.Context) error {
 }
 
 // ListMenuTree returns the full administrative menu tree sorted by sortOrder and createdAt.
-func (s *MenuService) ListMenuTree(ctx context.Context) ([]Menu, error) {
+func (s *Service) ListMenuTree(ctx context.Context) ([]Menu, error) {
 	items, err := s.store.ListMenus(ctx)
 	if err != nil {
 		return nil, apperr.Internal(fmt.Errorf("list menus: %w", err))
@@ -72,13 +111,16 @@ func (s *MenuService) ListMenuTree(ctx context.Context) ([]Menu, error) {
 }
 
 // ListUserMenuTree returns the active, visible navigation tree filtered by userID's permissions.
-func (s *MenuService) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([]Menu, error) {
-	ua, err := s.getUserAccess(ctx, userID)
+func (s *Service) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([]Menu, error) {
+	if s.permissionCodes == nil {
+		return nil, apperr.Internal(errors.New("navigation service: permission reader not configured"))
+	}
+	permissions, err := s.permissionCodes(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	permSet := make(map[string]struct{}, len(ua.Permissions))
-	for _, p := range ua.Permissions {
+	permSet := make(map[string]struct{}, len(permissions))
+	for _, p := range permissions {
 		permSet[p] = struct{}{}
 	}
 
@@ -91,7 +133,7 @@ func (s *MenuService) ListUserMenuTree(ctx context.Context, userID uuid.UUID) ([
 }
 
 // CreateMenu creates a custom directory, menu, or button node and writes an audit record.
-func (s *MenuService) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, error) {
+func (s *Service) CreateMenu(ctx context.Context, input CreateMenuInput) (Menu, error) {
 	code := strings.ToLower(strings.TrimSpace(input.Code))
 	title := strings.TrimSpace(input.Title)
 	path := strings.TrimSpace(input.Path)
@@ -103,7 +145,7 @@ func (s *MenuService) CreateMenu(ctx context.Context, input CreateMenuInput) (Me
 	}
 
 	var fieldErrs []apperr.FieldError
-	if len(code) < minRoleCodeLen || len(code) > maxRoleCodeLen || !roleCodePattern.MatchString(code) {
+	if len(code) < minMenuCodeLen || len(code) > maxMenuCodeLen || !menuCodePattern.MatchString(code) {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "code", Message: ErrCodeInvalidMenuCode})
 	}
 	if !isValidMenuType(input.Type) {
@@ -126,7 +168,7 @@ func (s *MenuService) CreateMenu(ctx context.Context, input CreateMenuInput) (Me
 	if status != MenuStatusActive && status != MenuStatusDisabled {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "status", Message: ErrCodeInvalidMenuStatus})
 	}
-	if permCode != "" && !IsValidPermissionCode(permCode) {
+	if permCode != "" && (s.isPermissionCode == nil || !s.isPermissionCode(permCode)) {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "permissionCode", Message: ErrCodeInvalidPermissionCode})
 	}
 	if len(fieldErrs) > 0 {
@@ -198,7 +240,7 @@ func (s *MenuService) CreateMenu(ctx context.Context, input CreateMenuInput) (Me
 }
 
 // UpdateMenu updates a menu node's metadata, parent, sort order, visibility, or status.
-func (s *MenuService) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, error) {
+func (s *Service) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Menu, error) {
 	var fieldErrs []apperr.FieldError
 	if input.Type != nil && !isValidMenuType(*input.Type) {
 		fieldErrs = append(fieldErrs, apperr.FieldError{Field: "type", Message: ErrCodeInvalidMenuType})
@@ -226,7 +268,7 @@ func (s *MenuService) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Me
 	}
 	if input.PermissionCode != nil {
 		pc := strings.TrimSpace(*input.PermissionCode)
-		if pc != "" && !IsValidPermissionCode(pc) {
+		if pc != "" && (s.isPermissionCode == nil || !s.isPermissionCode(pc)) {
 			fieldErrs = append(fieldErrs, apperr.FieldError{Field: "permissionCode", Message: ErrCodeInvalidPermissionCode})
 		}
 	}
@@ -394,7 +436,7 @@ func (s *MenuService) UpdateMenu(ctx context.Context, input UpdateMenuInput) (Me
 }
 
 // ReorderMenus batch-updates parent_id and sort_order for menu nodes inside one transaction.
-func (s *MenuService) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]Menu, error) {
+func (s *Service) ReorderMenus(ctx context.Context, input ReorderMenusInput) ([]Menu, error) {
 	if len(input.Items) == 0 {
 		return s.ListMenuTree(ctx)
 	}
@@ -472,7 +514,7 @@ func (s *MenuService) ReorderMenus(ctx context.Context, input ReorderMenusInput)
 }
 
 // DeleteMenu deletes a custom leaf menu node after checking system immutability and child count.
-func (s *MenuService) DeleteMenu(ctx context.Context, input DeleteMenuInput) error {
+func (s *Service) DeleteMenu(ctx context.Context, input DeleteMenuInput) error {
 	return withinTx(ctx, s.tx, func(txCtx context.Context) error {
 		if lockErr := database.AcquireAdvisoryXactLock(txCtx, menuTreeAdvisoryLockKey); lockErr != nil {
 			return apperr.Internal(lockErr)
@@ -506,7 +548,7 @@ func (s *MenuService) DeleteMenu(ctx context.Context, input DeleteMenuInput) err
 	})
 }
 
-func (s *MenuService) matchesDefaultMenuTitle(titleKey, candidate string) bool {
+func (s *Service) matchesDefaultMenuTitle(titleKey, candidate string) bool {
 	if s.i18n == nil || titleKey == "" {
 		return false
 	}
@@ -660,4 +702,52 @@ func derefUUID(id *uuid.UUID) uuid.UUID {
 		return uuid.Nil
 	}
 	return *id
+}
+
+func (s *Service) recordAudit(
+	ctx context.Context,
+	actorID *uuid.UUID,
+	actorUsername string,
+	meta RequestMeta,
+	resource string,
+	action string,
+	resourceID string,
+	metadata map[string]any,
+) error {
+	if s.audit == nil {
+		return nil
+	}
+	resolvedUsername := strings.TrimSpace(actorUsername)
+	if resolvedUsername == "" {
+		if id, ok := authctx.IdentityFromContext(ctx); ok && (actorID == nil || id.UserID == *actorID) {
+			resolvedUsername = strings.TrimSpace(id.Username)
+		}
+	}
+	if err := s.audit.Record(ctx, auditlog.Entry{
+		ActorID:       actorID,
+		ActorUsername: resolvedUsername,
+		Action:        action,
+		Resource:      resource,
+		ResourceID:    resourceID,
+		Status:        auditStatusSuccess,
+		IPAddress:     meta.IPAddress,
+		UserAgent:     meta.UserAgent,
+		Metadata:      metadata,
+	}); err != nil {
+		return apperr.Internal(fmt.Errorf("record audit %s: %w", action, err))
+	}
+	return nil
+}
+
+func withinTx(ctx context.Context, tx TxRunner, fn func(ctx context.Context) error) error {
+	if tx == nil {
+		return apperr.Internal(errors.New("navigation service: tx runner not configured"))
+	}
+	err := tx.WithinTx(ctx, fn)
+	if err != nil {
+		if _, ok := apperr.As(err); !ok {
+			return apperr.Internal(err)
+		}
+	}
+	return err
 }

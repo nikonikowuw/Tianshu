@@ -19,6 +19,7 @@ import (
 	"tianshu/internal/modules/audit"
 	"tianshu/internal/modules/dashboard"
 	"tianshu/internal/modules/files"
+	"tianshu/internal/modules/navigation"
 	"tianshu/internal/modules/setup"
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
@@ -36,29 +37,30 @@ const apiV1Prefix = "/api/v1"
 
 // App is the single composition root wiring platform infrastructure, modules, and HTTP server.
 type App struct {
-	cfg              config.Config
-	log              *slog.Logger
-	i18n             *i18n.Bundle
-	hasher           *security.PasswordHasher
-	jwt              *security.JWTManager
-	db               *pgxpool.Pool
-	tx               *database.TxManager
-	caches           cacheStores
-	rateLimiter      *httpserver.RateLimiter
-	storage          *storage.Registry
-	permissions      access.PermissionChecker
-	accessHandler    *access.Handler
-	audit            *audit.Service
-	auditHandler     *audit.Handler
-	files            *files.Service
-	filesHandler     *files.Handler
-	account          *account.Service
-	accountHandler   *account.Handler
-	activeCaller     account.ActiveCallerChecker
-	dashboardHandler *dashboard.Handler
-	setupHandler     *setup.Handler
-	engine           *gin.Engine
-	server           *http.Server
+	cfg               config.Config
+	log               *slog.Logger
+	i18n              *i18n.Bundle
+	hasher            *security.PasswordHasher
+	jwt               *security.JWTManager
+	db                *pgxpool.Pool
+	tx                *database.TxManager
+	caches            cacheStores
+	rateLimiter       *httpserver.RateLimiter
+	storage           *storage.Registry
+	permissions       access.PermissionChecker
+	accessHandler     *access.Handler
+	navigationHandler *navigation.Handler
+	audit             *audit.Service
+	auditHandler      *audit.Handler
+	files             *files.Service
+	filesHandler      *files.Handler
+	account           *account.Service
+	accountHandler    *account.Handler
+	activeCaller      account.ActiveCallerChecker
+	dashboardHandler  *dashboard.Handler
+	setupHandler      *setup.Handler
+	engine            *gin.Engine
+	server            *http.Server
 }
 
 // Options customizes App assembly (primarily for tests).
@@ -143,8 +145,8 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 	}
 	if pool != nil {
 		if err := application.initModules(ctx, moduleInitOptions{
-			syncAccessCatalog: true,
-			bootstrapAdmin:    true,
+			syncStartupCatalogs: true,
+			bootstrapAdmin:      true,
 		}); err != nil {
 			closeInitResources(pool, caches, storeReg)
 			return nil, err
@@ -169,8 +171,8 @@ func (a *App) Engine() *gin.Engine {
 }
 
 type moduleInitOptions struct {
-	syncAccessCatalog bool
-	bootstrapAdmin    bool
+	syncStartupCatalogs bool
+	bootstrapAdmin      bool
 }
 
 func initI18nBundle() (*i18n.Bundle, error) {
@@ -180,6 +182,9 @@ func initI18nBundle() (*i18n.Bundle, error) {
 	}
 	if err := bundle.RegisterFS("access", access.LocalesFS, "locales"); err != nil {
 		return nil, fmt.Errorf("register access locales: %w", err)
+	}
+	if err := bundle.RegisterFS("navigation", navigation.LocalesFS, "locales"); err != nil {
+		return nil, fmt.Errorf("register navigation locales: %w", err)
 	}
 	if err := bundle.RegisterFS("account", account.LocalesFS, "locales"); err != nil {
 		return nil, fmt.Errorf("register account locales: %w", err)
@@ -214,11 +219,6 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		Audit: auditSvc,
 		Log:   a.log,
 	})
-	if opts.syncAccessCatalog {
-		if err := accessSvc.SyncCatalog(ctx); err != nil {
-			return fmt.Errorf("sync access catalog: %w", err)
-		}
-	}
 
 	filesSvc := files.NewService(
 		a.db,
@@ -231,7 +231,20 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 		},
 	)
 
-	// Layer 2 (core account domain — depends strictly downward on Layer 1):
+	// Layer 2 (account and navigation capabilities — depend strictly downward):
+	navigationSvc := navigation.NewService(a.db, navigation.ServiceDeps{
+		Tx:               a.tx,
+		Audit:            auditSvc,
+		I18n:             a.i18n,
+		Log:              a.log,
+		PermissionCodes:  accessSvc.Authorization().PermissionCodes,
+		IsPermissionCode: access.IsValidPermissionCode,
+	})
+	if opts.syncStartupCatalogs {
+		if err := syncStartupCatalogs(ctx, a.tx, accessSvc, navigationSvc); err != nil {
+			return err
+		}
+	}
 	accountSvc := account.NewService(
 		a.cfg.Auth,
 		a.db,
@@ -272,7 +285,8 @@ func (a *App) initModules(ctx context.Context, opts moduleInitOptions) error {
 	a.audit = auditSvc
 	a.auditHandler = audit.NewHandler(auditSvc)
 	a.permissions = accessSvc.Authorization()
-	a.accessHandler = access.NewHandler(accessSvc.Roles(), accessSvc.Menus(), a.i18n)
+	a.accessHandler = access.NewHandler(accessSvc.Roles(), a.i18n)
+	a.navigationHandler = navigation.NewHandler(navigationSvc, a.i18n)
 	a.files = filesSvc
 	a.filesHandler = files.NewHandler(filesSvc, files.HandlerOptions{RateLimiter: a.rateLimiter})
 	a.account = accountSvc

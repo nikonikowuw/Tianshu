@@ -13,14 +13,10 @@ type RoutePermissions struct {
 	RequireCreate       gin.HandlerFunc // roles:create
 	RequireUpdate       gin.HandlerFunc // roles:update
 	RequireDelete       gin.HandlerFunc // roles:delete
-	RequireMenuRead     gin.HandlerFunc // menus:read || roles:read
-	RequireMenuCreate   gin.HandlerFunc // menus:create
-	RequireMenuUpdate   gin.HandlerFunc // menus:update
-	RequireMenuDelete   gin.HandlerFunc // menus:delete
 	RequireActiveCaller gin.HandlerFunc // active account + unrevoked session check on write endpoints
 }
 
-// RegisterRoutes mounts permission catalog, role CRUD, and menu tree endpoints under an authenticated route group.
+// RegisterRoutes mounts permission catalog and role CRUD endpoints under an authenticated route group.
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 	active := ensureActiveGuard(perms.RequireActiveCaller)
 
@@ -31,13 +27,6 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, perms RoutePermissions) {
 	rg.POST("/roles", ensureGuard(perms.RequireCreate), active, h.createRole)
 	rg.PATCH("/roles/:id", ensureGuard(perms.RequireUpdate), active, h.updateRole)
 	rg.DELETE("/roles/:id", ensureGuard(perms.RequireDelete), active, h.deleteRole)
-
-	rg.GET("/menus/user", h.listUserMenus)
-	rg.GET("/menus/tree", ensureGuard(perms.RequireMenuRead), h.listMenuTree)
-	rg.POST("/menus", ensureGuard(perms.RequireMenuCreate), active, h.createMenu)
-	rg.PUT("/menus/reorder", ensureGuard(perms.RequireMenuUpdate), active, h.reorderMenus)
-	rg.PATCH("/menus/:id", ensureGuard(perms.RequireMenuUpdate), active, h.updateMenu)
-	rg.DELETE("/menus/:id", ensureGuard(perms.RequireMenuDelete), active, h.deleteMenu)
 }
 
 func ensureGuard(fn gin.HandlerFunc) gin.HandlerFunc {

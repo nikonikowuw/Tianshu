@@ -177,12 +177,29 @@ func checkModuleTxOnlyInService(t *testing.T, relPath string, fileAST *ast.File)
 	if isModule && isModuleServiceFile(fileName) {
 		return
 	}
+	var startupTxSelectors = make(map[*ast.SelectorExpr]bool)
+	if relPath == "internal/app/service_catalog.go" {
+		for _, decl := range fileAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name.Name != "syncStartupCatalogs" || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "WithinTx" {
+					startupTxSelectors[sel] = true
+				}
+				return true
+			})
+		}
+	}
 	ast.Inspect(fileAST, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.SelectorExpr:
 			switch node.Sel.Name {
 			case "WithinTx", "WithinReadTx":
-				t.Errorf("%s must not reference .%s outside module service*.go", relPath, node.Sel.Name)
+				if !startupTxSelectors[node] {
+					t.Errorf("%s must not reference .%s outside module service*.go or the startup catalog coordinator", relPath, node.Sel.Name)
+				}
 			case "withinTx", "runInTx":
 				if isModule {
 					t.Errorf("%s must not reference .%s outside service*.go", relPath, node.Sel.Name)
@@ -448,12 +465,13 @@ func wire() {
 //
 // This enforces a strict module-level DAG and prevents both compile-time and runtime dependency cycles.
 var moduleLayers = map[string]int{
-	"audit":     0, // Layer 0: cross-cutting audit sink (zero business dependencies)
-	"access":    1, // Layer 1: foundation RBAC & menu domain
-	"files":     1, // Layer 1: foundation object storage & media domain
-	"account":   2, // Layer 2: core account, auth, session & profile domain
-	"setup":     3, // Layer 3: bootstrap orchestration
-	"dashboard": 3, // Layer 3: read-only aggregation
+	"audit":      0, // Layer 0: cross-cutting audit sink (zero business dependencies)
+	"access":     1, // Layer 1: foundation RBAC domain
+	"files":      1, // Layer 1: foundation object storage & media domain
+	"navigation": 2, // Layer 2: menu ownership and permission-filtered navigation
+	"account":    2, // Layer 2: core account, auth, session & profile domain
+	"setup":      3, // Layer 3: bootstrap orchestration
+	"dashboard":  3, // Layer 3: read-only aggregation
 }
 
 // TestModuleLayerDAG verifies that every module directory has a declared architectural layer
@@ -773,6 +791,8 @@ func extractReferencedModuleVars(expr ast.Expr, varModule map[string]string) []s
 		if mod, ok := varModule[v.Name]; ok {
 			return []string{mod}
 		}
+	case *ast.SelectorExpr:
+		return extractReferencedModuleVars(v.X, varModule)
 	case *ast.CallExpr:
 		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
 			return extractReferencedModuleVars(sel.X, varModule)

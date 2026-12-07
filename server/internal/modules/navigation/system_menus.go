@@ -1,4 +1,4 @@
-package access
+package navigation
 
 import "slices"
 
@@ -16,7 +16,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		TitleKey:       "ACCESS_MENU_DASHBOARD",
 		Path:           "/",
 		Icon:           "LayoutDashboard",
-		PermissionCode: PermDashboardRead,
+		PermissionCode: "dashboard:read",
 		SortOrder:      10,
 	},
 	{
@@ -32,7 +32,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		TitleKey:       "ACCESS_MENU_USERS",
 		Path:           "/users",
 		Icon:           "Users",
-		PermissionCode: PermUsersRead,
+		PermissionCode: "users:read",
 		SortOrder:      10,
 	},
 	{
@@ -40,7 +40,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_users_create",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_USERS_CREATE_NAME",
-		PermissionCode: PermUsersCreate,
+		PermissionCode: "users:create",
 		SortOrder:      10,
 	},
 	{
@@ -48,7 +48,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_users_update",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_USERS_UPDATE_NAME",
-		PermissionCode: PermUsersUpdate,
+		PermissionCode: "users:update",
 		SortOrder:      20,
 	},
 	{
@@ -56,7 +56,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_users_delete",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_USERS_DELETE_NAME",
-		PermissionCode: PermUsersDelete,
+		PermissionCode: "users:delete",
 		SortOrder:      30,
 	},
 	{
@@ -66,7 +66,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		TitleKey:       "ACCESS_MENU_ROLES",
 		Path:           "/roles",
 		Icon:           "Shield",
-		PermissionCode: PermRolesRead,
+		PermissionCode: "roles:read",
 		SortOrder:      20,
 	},
 	{
@@ -74,7 +74,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_roles_create",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_ROLES_CREATE_NAME",
-		PermissionCode: PermRolesCreate,
+		PermissionCode: "roles:create",
 		SortOrder:      10,
 	},
 	{
@@ -82,7 +82,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_roles_update",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_ROLES_UPDATE_NAME",
-		PermissionCode: PermRolesUpdate,
+		PermissionCode: "roles:update",
 		SortOrder:      20,
 	},
 	{
@@ -90,7 +90,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_roles_delete",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_ROLES_DELETE_NAME",
-		PermissionCode: PermRolesDelete,
+		PermissionCode: "roles:delete",
 		SortOrder:      30,
 	},
 	{
@@ -100,7 +100,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		TitleKey:       "ACCESS_MENU_MENUS",
 		Path:           "/menus",
 		Icon:           "ListTree",
-		PermissionCode: PermMenusRead,
+		PermissionCode: "menus:read",
 		SortOrder:      30,
 	},
 	{
@@ -108,7 +108,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_menus_create",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_MENUS_CREATE_NAME",
-		PermissionCode: PermMenusCreate,
+		PermissionCode: "menus:create",
 		SortOrder:      10,
 	},
 	{
@@ -116,7 +116,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_menus_update",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_MENUS_UPDATE_NAME",
-		PermissionCode: PermMenusUpdate,
+		PermissionCode: "menus:update",
 		SortOrder:      20,
 	},
 	{
@@ -124,7 +124,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_menus_delete",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_MENUS_DELETE_NAME",
-		PermissionCode: PermMenusDelete,
+		PermissionCode: "menus:delete",
 		SortOrder:      30,
 	},
 	{
@@ -134,7 +134,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		TitleKey:       "ACCESS_MENU_AUDIT_LOGS",
 		Path:           "/audit-logs",
 		Icon:           "ScrollText",
-		PermissionCode: PermAuditRead,
+		PermissionCode: "audit:read",
 		SortOrder:      40,
 	},
 	{
@@ -144,7 +144,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		TitleKey:       "ACCESS_MENU_FILES",
 		Path:           "/files",
 		Icon:           "Folder",
-		PermissionCode: PermFilesRead,
+		PermissionCode: "files:read",
 		SortOrder:      50,
 	},
 	{
@@ -152,7 +152,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_files_upload",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_FILES_UPLOAD_NAME",
-		PermissionCode: PermFilesUpload,
+		PermissionCode: "files:upload",
 		SortOrder:      10,
 	},
 	{
@@ -160,7 +160,7 @@ var systemMenuCatalog = []SystemMenuDef{
 		Code:           "btn_files_delete",
 		Type:           MenuTypeButton,
 		TitleKey:       "ACCESS_PERM_FILES_DELETE_NAME",
-		PermissionCode: PermFilesDelete,
+		PermissionCode: "files:delete",
 		SortOrder:      20,
 	},
 }

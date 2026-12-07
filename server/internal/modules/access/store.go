@@ -82,24 +82,11 @@ type roleStore interface {
 	ListUserIDsByRoleCode(ctx context.Context, code string) ([]uuid.UUID, error)
 }
 
-type menuStore interface {
-	EnsureSystemMenu(ctx context.Context, id uuid.UUID, parentID *uuid.UUID, def SystemMenuDef) (uuid.UUID, error)
-	ListMenus(ctx context.Context) ([]Menu, error)
-	GetMenuByID(ctx context.Context, id uuid.UUID) (Menu, error)
-	GetMenuByIDForUpdate(ctx context.Context, id uuid.UUID) (Menu, error)
-	CreateMenu(ctx context.Context, rec createMenuRecord) (Menu, error)
-	UpdateMenu(ctx context.Context, rec updateMenuRecord) (Menu, error)
-	UpdateMenuOrder(ctx context.Context, id uuid.UUID, parentID *uuid.UUID, sortOrder int32, actorID *uuid.UUID) error
-	CountMenuChildren(ctx context.Context, id uuid.UUID) (int64, error)
-	DeleteMenu(ctx context.Context, id uuid.UUID) error
-}
-
 // Only the construction path needs all persistence capabilities.
 type accessStores interface {
 	catalogStore
 	roleStore
 	authorizationStore
-	menuStore
 }
 
 type pgStore struct {

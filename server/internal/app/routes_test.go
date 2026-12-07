@@ -17,11 +17,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"tianshu/internal/modules/access"
 	"tianshu/internal/modules/account"
 	"tianshu/internal/platform/cache"
 	"tianshu/internal/platform/config"
+	"tianshu/internal/platform/database"
 	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/platform/logger"
 	"tianshu/internal/platform/security"
@@ -30,6 +32,11 @@ import (
 )
 
 func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cache.Memory) {
+	t.Helper()
+	return buildWiredTestAppWithPool(t, mutateCfg, nil)
+}
+
+func buildWiredTestAppWithPool(t *testing.T, mutateCfg func(*config.Config), pool *pgxpool.Pool) (*App, *cache.Memory) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -84,7 +91,11 @@ func buildWiredTestApp(t *testing.T, mutateCfg func(*config.Config)) (*App, *cac
 		storage:     storeReg,
 		engine:      engine,
 	}
-	if err := application.initModules(t.Context(), moduleInitOptions{}); err != nil {
+	if pool != nil {
+		application.db = pool
+		application.tx = database.NewTxManager(pool)
+	}
+	if err := application.initModules(t.Context(), moduleInitOptions{syncStartupCatalogs: pool != nil}); err != nil {
 		t.Fatalf("initModules() error = %v", err)
 	}
 	application.registerRoutes()

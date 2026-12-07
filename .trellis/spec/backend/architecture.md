@@ -72,7 +72,7 @@
 - 模块间**必须构成严格分层 DAG（禁止模块级循环依赖，禁止同层互指与下层反指上层）**：
   - **Layer 0（横切审计底座）**：`audit`（零业务模块依赖）
   - **Layer 1（基础能力域）**：`access`、`files`（仅可依赖 Layer 0）
-  - **Layer 2（核心账户域）**：`account`（合并原 `identity` + `auth`，统一拥有 `users` / `user_sessions` / `refresh_token_history`，仅可依赖 Layer 0/1）
+  - **Layer 2（账户与导航域）**：`account`（拥有 `users` / `user_sessions` / `refresh_token_history`）、`navigation`（拥有 `menus`），仅可依赖 Layer 0/1。
   - **Layer 3（编排与只读聚合域）**：`setup`、`dashboard`（仅可依赖 Layer 0/1/2）
 - `internal/app` 按拓扑序逐层构造各模块，适配器只在需要跨模块 DTO 转换或错误语义映射时编写，且在构造时即持有非 nil 依赖、**禁止构造后回填**。上述规则由 `internal/app/arch_test.go` 中的 `TestModuleLayerDAG` 与 `TestAppNoAdapterBackfill` 自动守卫；严禁为绕开环依赖在模块内拆分独立补丁网关或事件回调。
 
@@ -82,11 +82,12 @@
 - **必须导出**：`Service`、`NewService`、`Handler`、`NewHandler`、`LocalesFS`、`RegisterRoutes`（如需公开接口则另增 `RegisterPublicRoutes`）、供 `app` 适配或测试引用的领域模型、错误码与 `deps.go` 中的消费方窄接口/局部结构（用于 `ServiceDeps` 注入与 `internal/app/adapters.go` 编译期接口断言）。
 - **必须私有（小写）**：`store` 结构体及 `newStore`（仅在 `NewService` 内部实例化）、`request.go`/`response.go` 结构体、`handler*.go` 中的具体接口方法。
 
-### `access` 模块内职责
+### `access` 与 `navigation` 职责
 
-- 权限目录只声明和校验权限码；系统角色的默认授权策略归角色能力，菜单声明归菜单能力。三者仍在同一 `access` 包，不改变模块层级或表归属。
-- `access.Service` 只装配能力并负责 `SyncCatalog`：在同一个事务与咨询锁内依次同步权限、系统角色授权、系统菜单。调用方按需使用 `Roles()`、`Authorization()` 或 `Menus()`，不通过 `Service` 转发业务方法。
-- 角色写入与授权读取使用各自的私有持久化接口，共用同一个 sqlc 存储实现。角色不调用授权查询；运行期的角色权限和用户角色变更只在提交后触发共享权限缓存失效，启动同步不触发该钩子。事务内的授权查询绕开缓存读取当前事务的数据。菜单只读取授权结果用于筛选导航。
+- `access` 声明及校验权限码，角色能力管理授权。`access.Service` 只装配并同步权限目录和系统角色授权；调用方按需使用 `Roles()` 或 `Authorization()`，不经 `Service` 转发业务方法。
+- 角色写入与授权读取通过各自的私有持久化接口共用 sqlc 实现。运行期权限与角色绑定变更只在提交后触发缓存失效，启动同步不触发。事务内授权查询绕开缓存。
+- `navigation` 拥有菜单定义、菜单树和 `menus` 表；通过 `app` 注入权限码读取及目录校验，只用授权结果筛选导航。菜单的显隐、移动和删除不授予或撤销 API 权限。
+- 启动时 `internal/app/service_catalog.go` 的 `syncStartupCatalogs` 统一开启事务，依次调用 `access.SyncCatalog`（取得事务级咨询锁，同步权限及系统角色授权）和 `navigation.SyncSystemMenus`（仅在该事务内同步菜单）。获取的咨询锁跨两个步骤持有至事务结束；任一步失败全部回滚。
 
 ## 3. 运行时收口契约
 
@@ -101,14 +102,14 @@
   3. `handler.go` 遇错统一执行 `_ = c.Error(err); return`，不手写 HTTP 状态码分支。
   4. `ErrorHandler` 中间件按 `ctx` 中的语言调用 `platform/i18n` 渲染 `message`，并统一翻译 `validator` 参数校验错误；未预期内部错误仅记录结构化日志，对外固定返回 HTTP `500` 与 `INTERNAL_ERROR`，禁止暴露原始 SQL 或堆栈。
 - **跨请求共享状态与部署拓扑**：权限缓存、限流计数、登录失败/冷却等跨请求可变状态一律经 `platform/cache.Cache`（`Incr` 固定窗口 / `IncrSliding` 滑动窗口 / `IncrMany` 批量原子计数、`Counter`、`SetIfCounter` + `GetIfCounter` 版本守卫读写——递增版本计数即令旧值失效，删除仅回收空间）存取，HTTP 限流统一用 `httpserver.RateLimiter`（由 `app` 注入各 Handler，`RateLimitConfig.Name` 在共享存储中隔离命名空间）；业务模块禁止自建 `map + sync.Mutex` 承载此类状态，否则多实例下语义失效。`cache.driver=memory`（默认）零外部依赖、仅支持单实例；`cache.driver=redis` 后同一镜像可多副本运行，无需改代码（如 `TIANSHU_CACHE__DRIVER=redis`、`TIANSHU_CACHE__REDIS_ADDR`）。多实例下的其余协调全部基于 PostgreSQL：janitor 经 `database.RunExclusive`（会话级 `pg_try_advisory_lock`）保证同一时刻至多一个实例执行（不重叠；各实例仍按自身周期尝试，任务需幂等），`auto_migrate` 经 Goose 会话锁串行，`SyncCatalog` 与 setup 初始化经事务级咨询锁串行；上传文件须使用 `s3` 或所有实例共享的 `local_root` 卷（`redis + local` 启动时告警）。Redis 仅支持单节点（含 Sentinel/代理暴露的单端点），不支持 Cluster；运行期 Redis 故障按降级处理（`/readyz` 中为参考项，不置 503）。
-- **事务边界**：仅允许在 `service*.go` 调用 `TxManager.WithinTx` / `TxManager.WithinReadTx`；`store*.go` 通过 `database.Executor(ctx, pool)` 自动拾取当前事务并绑定 `dbgen.New(exec)`，无事务时回落到连接池；业务模块与 `app` 生产代码禁止直接引用 `pgx.Tx` 或调用 `Begin` / `BeginTx`（由 `arch_test.go` 强制守卫）。
+- **事务边界**：只在模块 `service*.go` 调用 `TxManager.WithinTx` / `TxManager.WithinReadTx`；唯一应用层入口是 `internal/app/service_catalog.go` 的 `syncStartupCatalogs`，仅用 `WithinTx` 保持启动目录同步的原子性。`store*.go` 通过 `database.Executor(ctx, pool)` 自动拾取当前事务并绑定 `dbgen.New(exec)`，无事务时回落到连接池；业务模块与 `app` 生产代码禁止直接引用 `pgx.Tx` 或调用 `Begin` / `BeginTx`（由 `arch_test.go` 强制守卫）。
 - **静态资源与 SPA**：前端构建产物由 `internal/webui` 提供；API 路由优先，`NoRoute` 中 `/api/*` 未匹配仍返回 JSON 404，其余路径回退 `index.html`。详见第 6 节。
 
 ## 4. 新增业务模块固定清单
 
 新建任意业务模块时，按顺序完整执行以下 6 步，不得跳过：
 
-1. 在 `migrations/` 新增版本化 SQL 迁移文件。
+1. 在 `migrations/` 新增版本化 SQL 迁移文件；无表结构变化的模块迁移不新增迁移。
 2. 在 `internal/modules/<domain>/` 编写 `queries.sql`，在 `sqlc.yaml` 追加该模块规则并执行 `sqlc generate`。
 3. 在 `internal/modules/<domain>/` 按固定模板补齐 `model.go`、`errors.go`、`locales/{zh-CN,en-US}.toml`、`locales.go`、`store.go`、`service.go`、`request.go`、`response.go`、`handler.go`、`router.go`（存在跨模块调用时补 `deps.go`）。显式例外：`setup` 这类纯跨模块编排模块可省略 `queries.sql`、`internal/dbgen/` 与 `store.go`；`dashboard` 不拥有写表，但可保留只读聚合 `queries.sql`、`internal/dbgen/` 与 `store.go`（详见 [data-model.md](./data-model.md) 第 3 节）。
 4. 在 `internal/app/app.go` 注册 `<domain>.LocalesFS` 并实例化 `Service` 与 `Handler`（如需跨模块结构体转换则同步编写适配器）。

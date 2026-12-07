@@ -103,16 +103,12 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 
 	var activeCallerErr error
 	api := engine.Group("/api/v1", mockAuth)
-	NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(api, RoutePermissions{
-		RequireRead:       RequirePermission(svc.Authorization(), PermRolesRead),
-		RequireOptions:    RequireAnyPermission(svc.Authorization(), PermUsersRead, PermRolesRead),
-		RequireCreate:     RequirePermission(svc.Authorization(), PermRolesCreate),
-		RequireUpdate:     RequirePermission(svc.Authorization(), PermRolesUpdate),
-		RequireDelete:     RequirePermission(svc.Authorization(), PermRolesDelete),
-		RequireMenuRead:   RequireAnyPermission(svc.Authorization(), PermMenusRead, PermRolesRead),
-		RequireMenuCreate: RequirePermission(svc.Authorization(), PermMenusCreate),
-		RequireMenuUpdate: RequirePermission(svc.Authorization(), PermMenusUpdate),
-		RequireMenuDelete: RequirePermission(svc.Authorization(), PermMenusDelete),
+	NewHandler(svc.Roles(), bundle).RegisterRoutes(api, RoutePermissions{
+		RequireRead:    RequirePermission(svc.Authorization(), PermRolesRead),
+		RequireOptions: RequireAnyPermission(svc.Authorization(), PermUsersRead, PermRolesRead),
+		RequireCreate:  RequirePermission(svc.Authorization(), PermRolesCreate),
+		RequireUpdate:  RequirePermission(svc.Authorization(), PermRolesUpdate),
+		RequireDelete:  RequirePermission(svc.Authorization(), PermRolesDelete),
 		RequireActiveCaller: func(c *gin.Context) {
 			if activeCallerErr != nil {
 				_ = c.Error(activeCallerErr)
@@ -351,10 +347,6 @@ func TestAccessHTTPRoutesContract(t *testing.T) {
 			{http.MethodPost, "/api/v1/roles", `{"code":"active_guard","name":"Active Guard"}`},
 			{http.MethodPatch, "/api/v1/roles/" + sampleID, `{"name":"Updated"}`},
 			{http.MethodDelete, "/api/v1/roles/" + sampleID, ""},
-			{http.MethodPost, "/api/v1/menus", `{"type":"menu","code":"guard_menu","title":"Guard","path":"/guard"}`},
-			{http.MethodPut, "/api/v1/menus/reorder", `{"items":[{"id":"` + sampleID + `","sortOrder":1}]}`},
-			{http.MethodPatch, "/api/v1/menus/" + sampleID, `{"title":"Updated"}`},
-			{http.MethodDelete, "/api/v1/menus/" + sampleID, ""},
 		}
 
 		activeCallerErr = apperr.Unauthorized(apperr.CodeUnauthorized)
@@ -397,7 +389,7 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewEngine() error = %v", err)
 		}
-		NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{})
+		NewHandler(svc.Roles(), bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{})
 
 		for _, tc := range []struct {
 			method string
@@ -405,7 +397,6 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 		}{
 			{http.MethodGet, "/api/v1/roles"},
 			{http.MethodPost, "/api/v1/roles"},
-			{http.MethodPost, "/api/v1/menus"},
 		} {
 			rec := doJSONReq(engine, tc.method, tc.path, "", "en-US", "")
 			assertErrorContract(t, rec, http.StatusForbidden, apperr.CodeForbidden)
@@ -422,16 +413,12 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 			t.Fatalf("NewEngine() error = %v", err)
 		}
 		allowPerm := func(c *gin.Context) { c.Next() }
-		NewHandler(svc.Roles(), svc.Menus(), bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{
-			RequireRead:       allowPerm,
-			RequireOptions:    allowPerm,
-			RequireCreate:     allowPerm,
-			RequireUpdate:     allowPerm,
-			RequireDelete:     allowPerm,
-			RequireMenuRead:   allowPerm,
-			RequireMenuCreate: allowPerm,
-			RequireMenuUpdate: allowPerm,
-			RequireMenuDelete: allowPerm,
+		NewHandler(svc.Roles(), bundle).RegisterRoutes(engine.Group("/api/v1"), RoutePermissions{
+			RequireRead:    allowPerm,
+			RequireOptions: allowPerm,
+			RequireCreate:  allowPerm,
+			RequireUpdate:  allowPerm,
+			RequireDelete:  allowPerm,
 		})
 
 		sampleID := uuid.Must(uuid.NewV7()).String()
@@ -442,10 +429,6 @@ func TestRegisterRoutesNilGuardFailsClosed(t *testing.T) {
 			{http.MethodPost, "/api/v1/roles"},
 			{http.MethodPatch, "/api/v1/roles/" + sampleID},
 			{http.MethodDelete, "/api/v1/roles/" + sampleID},
-			{http.MethodPost, "/api/v1/menus"},
-			{http.MethodPut, "/api/v1/menus/reorder"},
-			{http.MethodPatch, "/api/v1/menus/" + sampleID},
-			{http.MethodDelete, "/api/v1/menus/" + sampleID},
 		} {
 			rec := doJSONReq(engine, tc.method, tc.path, "", "en-US", "")
 			assertErrorContract(t, rec, http.StatusUnauthorized, apperr.CodeUnauthorized)

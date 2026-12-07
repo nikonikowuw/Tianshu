@@ -12,6 +12,7 @@ import (
 	"tianshu/internal/modules/access"
 	"tianshu/internal/modules/account"
 	"tianshu/internal/modules/files"
+	"tianshu/internal/modules/navigation"
 	"tianshu/internal/platform/httpserver"
 	"tianshu/internal/shared/apperr"
 	"tianshu/internal/shared/authctx"
@@ -101,10 +102,15 @@ func (a *App) registerRoutes() {
 				RequireCreate:       access.RequirePermission(a.permissions, access.PermRolesCreate),
 				RequireUpdate:       access.RequirePermission(a.permissions, access.PermRolesUpdate),
 				RequireDelete:       access.RequirePermission(a.permissions, access.PermRolesDelete),
-				RequireMenuRead:     access.RequireAnyPermission(a.permissions, access.PermMenusRead, access.PermRolesRead),
-				RequireMenuCreate:   access.RequirePermission(a.permissions, access.PermMenusCreate),
-				RequireMenuUpdate:   access.RequirePermission(a.permissions, access.PermMenusUpdate),
-				RequireMenuDelete:   access.RequirePermission(a.permissions, access.PermMenusDelete),
+				RequireActiveCaller: account.RequireActiveCaller(a.activeCaller),
+			})
+		}
+		if a.navigationHandler != nil && a.permissions != nil && a.activeCaller != nil {
+			a.navigationHandler.RegisterRoutes(authedV1, navigation.RoutePermissions{
+				RequireRead:         access.RequireAnyPermission(a.permissions, access.PermMenusRead, access.PermRolesRead),
+				RequireCreate:       access.RequirePermission(a.permissions, access.PermMenusCreate),
+				RequireUpdate:       access.RequirePermission(a.permissions, access.PermMenusUpdate),
+				RequireDelete:       access.RequirePermission(a.permissions, access.PermMenusDelete),
 				RequireActiveCaller: account.RequireActiveCaller(a.activeCaller),
 			})
 		}
