@@ -278,7 +278,8 @@
 - `PUT /api/v1/menus/reorder`（`menus:update` + 操作者账号活跃且会话未吊销）：批量调整菜单节点父级与排序 `{ "items": [{ "id", "parentId", "sortOrder" }] }`（1–500 项），返回 `200 { "items": [MenuNodeDTO...] }`。
 - `DELETE /api/v1/menus/:id`（`menus:delete` + 操作者账号活跃且会话未吊销）：删除自定义叶子菜单节点，返回 `204`。
 - `MenuNodeDTO` 字段：`id`、`parentId`（UUID 或 `null`）、`type`（`directory` / `menu` / `button`）、`code`、`title`（系统菜单优先按 `Accept-Language` 翻译）、`path`、`icon`、`permissionCode`、`sortOrder`、`visible`、`status`（`active` / `disabled`）、`isSystem`、`children`（`MenuNodeDTO[]`，空为 `[]`）、`createdBy` / `updatedBy`（UUID 或 `null`）、`createdAt` / `updatedAt`（RFC3339）。
-- `access` 模块字段级校验键（通过 `422 VALIDATION_FAILED` 的 `errors[].message` 翻译返回）：`ACCESS_INVALID_ROLE_CODE`、`ACCESS_INVALID_ROLE_NAME`、`ACCESS_INVALID_ROLE_DESCRIPTION`、`ACCESS_INVALID_PERMISSION_CODE`、`ACCESS_INVALID_NUMBER`、`ACCESS_INVALID_BOOL`、`ACCESS_INVALID_MENU_CODE`、`ACCESS_MENU_CODE_IMMUTABLE`、`ACCESS_INVALID_MENU_TYPE`、`ACCESS_INVALID_MENU_TITLE`、`ACCESS_INVALID_MENU_PATH`、`ACCESS_INVALID_MENU_ICON`、`ACCESS_INVALID_MENU_STATUS`、`ACCESS_DUPLICATE_MENU_ID`、`MENUS_INVALID_PARENT`。
+- `access` 模块字段级校验键（通过 `422 VALIDATION_FAILED` 的 `errors[].message` 翻译返回）：`ACCESS_INVALID_ROLE_CODE`、`ACCESS_INVALID_ROLE_NAME`、`ACCESS_INVALID_ROLE_DESCRIPTION`、`ACCESS_INVALID_PERMISSION_CODE`、`ACCESS_INVALID_NUMBER`、`ACCESS_INVALID_BOOL`。
+- `navigation` 模块字段级校验键（同上返回通道）：`ACCESS_INVALID_MENU_CODE`、`ACCESS_MENU_CODE_IMMUTABLE`、`ACCESS_INVALID_MENU_TYPE`、`ACCESS_INVALID_MENU_TITLE`、`ACCESS_INVALID_MENU_PATH`、`ACCESS_INVALID_MENU_ICON`、`ACCESS_INVALID_MENU_STATUS`、`ACCESS_DUPLICATE_MENU_ID`、`MENUS_INVALID_PARENT`。错误码字符串保持不变（前端与既有断言依赖），仅所有权与语言包归属迁至 `navigation`。
 
 ## 13. Files 端点契约
 

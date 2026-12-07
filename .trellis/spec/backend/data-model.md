@@ -28,15 +28,15 @@
 
 ## 3. 表所有权
 
-| 模块        | 拥有表                                                               | 说明                                                   |
-| ----------- | -------------------------------------------------------------------- | ------------------------------------------------------ |
-| `account`   | `users`、`user_sessions`、`refresh_token_history`                    | 统一账户生命周期、认证、Refresh 轮换重放检测、会话、用户管理与个人中心 |
-| `access`    | `roles`、`permissions`、`user_roles`、`role_permissions`             | 角色、权限目录与关联绑定                               |
-| `navigation` | `menus`                                                           | 动态菜单树；只消费有效权限用于筛选导航                  |
-| `audit`     | `audit_logs`                                                         | 只写/只读审计（Layer 0 横切底座）                      |
-| `files`     | `files`                                                              | 通用文件与头像资产元数据及对象存储（Layer 1 基础能力） |
-| `dashboard` | 无                                                                   | 只读聚合，不拥有写表                                   |
-| `setup`     | 无                                                                   | 编排 `account` / `access` / `audit`，不建自己的表      |
+| 模块         | 拥有表                                                   | 说明                                                                   |
+| ------------ | -------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `account`    | `users`、`user_sessions`、`refresh_token_history`        | 统一账户生命周期、认证、Refresh 轮换重放检测、会话、用户管理与个人中心 |
+| `access`     | `roles`、`permissions`、`user_roles`、`role_permissions` | 角色、权限目录与关联绑定                                               |
+| `navigation` | `menus`                                                  | 动态菜单树；只消费有效权限用于筛选导航                                 |
+| `audit`      | `audit_logs`                                             | 只写/只读审计（Layer 0 横切底座）                                      |
+| `files`      | `files`                                                  | 通用文件与头像资产元数据及对象存储（Layer 1 基础能力）                 |
+| `dashboard`  | 无                                                       | 只读聚合，不拥有写表                                                   |
+| `setup`      | 无                                                       | 编排 `account` / `access` / `audit`，不建自己的表                      |
 
 规则：
 
